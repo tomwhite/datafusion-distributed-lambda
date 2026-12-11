@@ -21,4 +21,4 @@ url = "2"
 strip = true
 
 [patch.crates-io]
-datafusion-distributed = { git = "https://github.com/datafusion-contrib/datafusion-distributed", rev = "b879aae" }
+datafusion-distributed = { git = "https://github.com/tomwhite/datafusion-distributed", branch = "dfd-lambda" }

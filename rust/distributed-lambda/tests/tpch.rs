@@ -214,3 +214,24 @@ async fn what_the_client_holds_runs_there() -> Result<()> {
     }
     Ok(())
 }
+
+/// Each stage's tasks report their time and their operators' metrics, the
+/// leaves under a combine through their dispatcher.
+#[tokio::test]
+async fn explain_analyze_shows_the_lambdas_metrics() -> Result<()> {
+    let sql = std::fs::read_to_string("../../queries/q6.sql")?;
+    let ctx = session().await?;
+    let batches = ctx
+        .sql(&format!("EXPLAIN ANALYZE {sql}"))
+        .await?
+        .collect()
+        .await?;
+    let explained = pretty_format_batches(&batches)?.to_string();
+    for stage in ["Stage 1 ── tasks=5", "Stage 2 ── tasks=2"] {
+        let header = explained.lines().find(|line| line.contains(stage)).unwrap();
+        assert!(header.contains("lambda_time={0:"), "{header}");
+    }
+    assert!(explained.contains("bytes_scanned="));
+    assert!(explained.contains("mode=PartialReduce"));
+    Ok(())
+}

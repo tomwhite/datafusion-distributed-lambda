@@ -4,8 +4,10 @@
 //! combine stage, the reduction-tree rule's `PartialReduce` over a leaf
 //! stage, runs with that leaf as one `map_combine` call: the leaf's tasks
 //! as workers, the combine stage's as combining dispatchers. Any other
-//! stage is one `map_unordered` call. A query's plans and outputs are
-//! dropped when DFD closes its coordinator channels, as the query ends.
+//! stage is one `map_unordered` call. Once a stage has run, each of its
+//! tasks' metrics go back on its coordinator channel, as a worker's would. A
+//! query's plans and outputs are dropped when DFD closes its coordinator
+//! channels, as the query ends.
 
 use crate::{Backend, MapLambdaConfig, external, groups};
 use async_trait::async_trait;
@@ -19,10 +21,11 @@ use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 use datafusion_distributed::{
     ChannelResolver, CoordinatorToWorkerMsg, ExecuteTaskRequest, GetWorkerInfoRequest,
     GetWorkerInfoResponse, MaybeEncoded, NetworkBoundaryExt, NetworkShuffleExec, RouteTaskEvent,
-    RouteTaskEventResponse, RouteTaskHandler, SetPlanRequest, Stage, WorkerChannel,
+    RouteTaskEventResponse, RouteTaskHandler, SetPlanRequest, Stage, TaskMetrics, WorkerChannel,
     WorkerToCoordinatorMsg,
 };
 use datafusion_distributed_lambda_worker::{self as worker, Output, Task};
+use futures::channel::mpsc::{UnboundedSender, unbounded};
 use futures::future::BoxFuture;
 use futures::stream::{self, BoxStream};
 use futures::{FutureExt, StreamExt};
@@ -51,6 +54,8 @@ struct Query {
 #[derive(Default)]
 struct StageRun {
     plans: Mutex<Vec<Option<Arc<dyn ExecutionPlan>>>>,
+    /// Each task's coordinator channel, until its metrics are sent.
+    reports: Mutex<Vec<Option<UnboundedSender<TaskMetrics>>>>,
     /// Run once, however many tasks read it.
     outputs: OnceCell<Arc<Vec<Output>>>,
 }
@@ -71,7 +76,7 @@ impl Exchange {
         }))
     }
 
-    fn set_plan(&self, request: SetPlanRequest) -> Result<()> {
+    fn set_plan(&self, request: SetPlanRequest) -> Result<Arc<StageRun>> {
         let MaybeEncoded::Decoded(plan) = request.plan else {
             return internal_err!("an encoded plan from the coordinator");
         };
@@ -85,6 +90,22 @@ impl Exchange {
         let mut plans = stage.plans.lock().unwrap();
         plans.resize(request.task_count, None);
         plans[key.task_number] = Some(plan);
+        drop(plans);
+        Ok(stage)
+    }
+
+    /// Sends each of `stage`'s tasks its metrics, in task order, and ends its
+    /// coordinator channel. DFD takes a channel ended without metrics as a
+    /// task that recorded none.
+    fn report(&self, query: Uuid, stage: usize, metrics: Vec<Option<TaskMetrics>>) -> Result<()> {
+        let run = self.stage(query, stage)?;
+        let mut reports = run.reports.lock().unwrap();
+        for (tx, metrics) in reports.drain(..).zip(metrics) {
+            if let (Some(tx), Some(metrics)) = (tx, metrics) {
+                // The coordinator may have gone, its query cancelled.
+                let _ = tx.unbounded_send(metrics);
+            }
+        }
         Ok(())
     }
 
@@ -149,11 +170,13 @@ impl Exchange {
             let leaves = self
                 .plans(query, leaf)?
                 .into_iter()
-                .map(|plan| {
+                .enumerate()
+                .map(|(number, plan)| {
                     let plan = worker::encode_plan(cfg, plan)?;
                     Ok(Task {
                         plan,
                         inputs: vec![],
+                        number,
                     })
                 })
                 .collect::<Result<_>>()?;
@@ -161,16 +184,34 @@ impl Exchange {
             let states = self
                 .0
                 .backend
-                .map_combine(leaves, combine, plans.len(), options);
-            return Ok(Arc::new(states.await?));
+                .map_combine(leaves, combine, plans.len(), options)
+                .await?;
+            let leaf_tasks = self.plans(query, leaf)?.len();
+            let mut leaf_metrics = vec![None; leaf_tasks];
+            for state in &states {
+                for (task, metrics) in &state.leaves {
+                    if let Some(slot) = leaf_metrics.get_mut(*task) {
+                        *slot = Some(metrics.to_task_metrics()?);
+                    }
+                }
+            }
+            self.report(query, leaf, leaf_metrics)?;
+            self.report(query, stage, task_metrics(&states)?)?;
+            return Ok(Arc::new(states));
         }
         let mut tasks = Vec::with_capacity(plans.len());
         for (index, plan) in plans.iter().enumerate() {
             let inputs = self.inputs(query, plan, index, plans.len(), &ctx).await?;
             let plan = worker::encode_plan(cfg, Arc::clone(plan))?;
-            tasks.push(Task { plan, inputs });
+            tasks.push(Task {
+                plan,
+                inputs,
+                number: index,
+            });
         }
-        Ok(Arc::new(self.0.backend.map(tasks, options).await?))
+        let outputs = self.0.backend.map(tasks, options).await?;
+        self.report(query, stage, task_metrics(&outputs)?)?;
+        Ok(Arc::new(outputs))
     }
 
     /// The leaf stage `plan` reduces, if it is a combine stage's: a
@@ -225,6 +266,13 @@ impl Exchange {
         }
         Ok(inputs)
     }
+}
+
+fn task_metrics(outputs: &[Output]) -> Result<Vec<Option<TaskMetrics>>> {
+    outputs
+        .iter()
+        .map(|output| output.metrics.to_task_metrics().map(Some))
+        .collect()
 }
 
 fn partition(output: &Output, p: usize) -> Result<String> {
@@ -286,14 +334,23 @@ impl WorkerChannel for Exchange {
         _: ExecutionPlanMetricsSet,
         _: &Arc<TaskContext>,
     ) -> Result<BoxStream<'static, Result<WorkerToCoordinatorMsg>>> {
-        let query = set_plan_request.task_key.query_id;
-        self.set_plan(set_plan_request)?;
+        let key = set_plan_request.task_key;
+        let task_count = set_plan_request.task_count;
+        let run = self.set_plan(set_plan_request)?;
+        let (tx, rx) = unbounded();
+        {
+            let mut reports = run.reports.lock().unwrap();
+            reports.resize_with(task_count, || None);
+            reports[key.task_number] = Some(tx);
+        }
         let this = self.clone();
         tokio::spawn(async move {
             from_coordinator.for_each(|_| async {}).await;
-            this.close_channel(query);
+            this.close_channel(key.query_id);
         });
-        Ok(stream::empty().boxed())
+        Ok(rx
+            .map(|metrics| Ok(WorkerToCoordinatorMsg::TaskMetrics(metrics)))
+            .boxed())
     }
 
     async fn execute_task(

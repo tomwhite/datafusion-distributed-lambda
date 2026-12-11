@@ -5,10 +5,12 @@ edition = "2024"
 
 [dependencies]
 arrow = { workspace = true }
+async-trait = "0.1"
 base64 = { workspace = true }
 datafusion = { workspace = true }
 datafusion-proto = { workspace = true }
 datafusion-distributed = { workspace = true }
+futures = { workspace = true }
 lambda_runtime = "1.0.1"
 map-lambda-combiner = { git = "https://github.com/tomwhite/map-lambda", tag = "v0.4.0" }
 object_store = { workspace = true }

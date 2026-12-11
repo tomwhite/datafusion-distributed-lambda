@@ -1,8 +1,17 @@
+use async_trait::async_trait;
 use datafusion::common::{Result, internal_datafusion_err};
 use datafusion::execution::object_store::{DefaultObjectStoreRegistry, ObjectStoreRegistry};
-use object_store::ObjectStore;
+use futures::StreamExt;
+use futures::stream::BoxStream;
 use object_store::aws::AmazonS3Builder;
+use object_store::path::Path;
+use object_store::{
+    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+    PutMultipartOptions, PutOptions, PutPayload, PutResult,
+};
+use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use url::Url;
 
 /// Makes an S3 store, with credentials and region from the environment, for
@@ -32,12 +41,157 @@ impl ObjectStoreRegistry for S3Registry {
         let bucket = url
             .host_str()
             .ok_or_else(|| internal_datafusion_err!("no bucket in {url}"))?;
-        let store: Arc<dyn ObjectStore> = Arc::new(
-            AmazonS3Builder::from_env()
-                .with_bucket_name(bucket)
-                .build()?,
-        );
+        let s3 = AmazonS3Builder::from_env()
+            .with_bucket_name(bucket)
+            .build()?;
+        let store: Arc<dyn ObjectStore> = Arc::new(Counted(Arc::new(s3)));
         self.0.register_store(url, Arc::clone(&store));
         Ok(store)
+    }
+}
+
+/// The S3 requests this process has made, by what S3 bills them as. A Lambda
+/// runs one invocation at a time, so a task's are the difference across it.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Requests {
+    pub gets: usize,
+    pub lists: usize,
+}
+
+static GETS: AtomicUsize = AtomicUsize::new(0);
+static LISTS: AtomicUsize = AtomicUsize::new(0);
+
+impl Requests {
+    pub(crate) fn so_far() -> Self {
+        Self {
+            gets: GETS.load(Ordering::Relaxed),
+            lists: LISTS.load(Ordering::Relaxed),
+        }
+    }
+
+    pub(crate) fn since(self, before: Self) -> Self {
+        Self {
+            gets: self.gets - before.gets,
+            lists: self.lists - before.lists,
+        }
+    }
+}
+
+const KEYS_PER_LIST_PAGE: usize = 1000;
+
+/// Counts its store's requests. `get_ranges` must stay the trait's default,
+/// which goes through `get_opts`: the inner store's wouldn't be counted.
+/// HEADs go through `get_opts` too, and are billed as GETs.
+#[derive(Debug)]
+struct Counted(Arc<dyn ObjectStore>);
+
+impl fmt::Display for Counted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Counted({})", self.0)
+    }
+}
+
+fn count_pages(
+    listing: BoxStream<'static, object_store::Result<ObjectMeta>>,
+) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+    LISTS.fetch_add(1, Ordering::Relaxed);
+    listing
+        .enumerate()
+        .map(|(i, meta)| {
+            if i > 0 && i % KEYS_PER_LIST_PAGE == 0 {
+                LISTS.fetch_add(1, Ordering::Relaxed);
+            }
+            meta
+        })
+        .boxed()
+}
+
+#[async_trait]
+impl ObjectStore for Counted {
+    async fn put_opts(
+        &self,
+        location: &Path,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> object_store::Result<PutResult> {
+        self.0.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &Path,
+        opts: PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        self.0.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &Path,
+        options: GetOptions,
+    ) -> object_store::Result<GetResult> {
+        GETS.fetch_add(1, Ordering::Relaxed);
+        self.0.get_opts(location, options).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, object_store::Result<Path>>,
+    ) -> BoxStream<'static, object_store::Result<Path>> {
+        self.0.delete_stream(locations)
+    }
+
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        count_pages(self.0.list(prefix))
+    }
+
+    fn list_with_offset(
+        &self,
+        prefix: Option<&Path>,
+        offset: &Path,
+    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        count_pages(self.0.list_with_offset(prefix, offset))
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
+        LISTS.fetch_add(1, Ordering::Relaxed);
+        self.0.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &Path,
+        to: &Path,
+        options: CopyOptions,
+    ) -> object_store::Result<()> {
+        self.0.copy_opts(from, to, options).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use object_store::ObjectStoreExt;
+    use object_store::memory::InMemory;
+
+    #[tokio::test]
+    async fn counts_ranges_heads_and_list_pages() -> object_store::Result<()> {
+        let store = Counted(Arc::new(InMemory::new()));
+        let path = Path::from("a");
+        store.put(&path, vec![0u8; 4 << 20].into()).await?;
+        let before = Requests::so_far();
+        store
+            .get_ranges(&path, &[0..10, 3 << 20..(3 << 20) + 10])
+            .await?;
+        store.head(&path).await?;
+        for i in 0..KEYS_PER_LIST_PAGE {
+            store
+                .put(&Path::from(format!("b/{i}")), vec![].into())
+                .await?;
+        }
+        store.list(Some(&Path::from("b"))).count().await;
+        let made = Requests::so_far().since(before);
+        assert_eq!((made.gets, made.lists), (3, 1));
+        Ok(())
     }
 }

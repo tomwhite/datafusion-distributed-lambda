@@ -18,9 +18,9 @@
 //! # }
 //! ```
 
-use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::{DataFusionError, Result, internal_datafusion_err};
 use datafusion::prelude::{ParquetReadOptions, SessionContext};
+use datafusion_distributed_lambda_worker::partial_reduce::Reducer;
 use datafusion_distributed_lambda_worker::{self as worker, Output, Task};
 use futures::future::BoxFuture;
 use futures::{FutureExt, StreamExt};
@@ -214,8 +214,7 @@ impl Backend for InProcess {
         async move {
             let mut outputs = Vec::with_capacity(tasks.len());
             for task in &tasks {
-                let partitions = worker::run_task(&ctx, task).await?;
-                outputs.push(Output { partitions });
+                outputs.push(worker::run_task(&ctx, task).await?);
             }
             Ok(outputs)
         }
@@ -231,23 +230,15 @@ impl Backend for InProcess {
     ) -> BoxFuture<'static, Result<Vec<Output>>> {
         let ctx = self.0.clone();
         async move {
-            let plan = worker::decode_plan(&ctx, &combine)?;
             let mut states = Vec::with_capacity(dispatchers);
             for group in groups(leaves, dispatchers) {
-                let mut batches = Vec::new();
+                let mut reducer = Reducer::new(ctx.clone(), &combine)?;
                 for leaf in &group {
-                    let partitions = worker::run_task(&ctx, leaf).await?;
-                    batches.extend(decode(&Output { partitions })?);
+                    if reducer.add(worker::run_task(&ctx, leaf).await?)? {
+                        reducer.merge().await?;
+                    }
                 }
-                if batches.is_empty() {
-                    states.push(Output::default());
-                    continue;
-                }
-                let state = worker::reduce(&ctx, &plan, batches).await?;
-                let state = worker::encode_batches(&plan.schema(), &state)?;
-                states.push(Output {
-                    partitions: vec![state],
-                });
+                states.push(reducer.finish().await?.unwrap_or_default());
             }
             Ok(states)
         }
@@ -269,14 +260,6 @@ pub(crate) fn groups<T>(tasks: Vec<T>, count: usize) -> Vec<Vec<T>> {
                 .collect()
         })
         .collect()
-}
-
-fn decode(output: &Output) -> Result<Vec<RecordBatch>> {
-    let mut batches = Vec::new();
-    for partition in &output.partitions {
-        batches.extend(worker::decode_batches(partition)?);
-    }
-    Ok(batches)
 }
 
 /// Register each of `tables` as the Parquet files in its directory under

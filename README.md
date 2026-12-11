@@ -36,8 +36,10 @@ The tests run TPC-H queries in-process, reading the data DFD's own tests
 generate in a DFD checkout beside this one, or the directory in
 `TPCH_DATA`.
 
-The map-lambda crates are pinned to its `v0.4.0` tag. DFD is upstream's
-`main` at a fixed revision.
+The map-lambda crates are pinned to its `v0.4.0` tag. DFD is the
+`dfd-lambda` branch of a fork: upstream's `main` with a public encoding of
+metrics sets, which `EXPLAIN ANALYZE` needs to carry each Lambda's metrics
+back.
 
 ## As a library
 
@@ -82,8 +84,9 @@ AWS, and `--in-process` runs the tasks in the client, invoking no Lambda.
 As in datafusion-cli, every `-f` file runs before any `-c` command, and
 statements in `~/.datafusionrc`, or the files given with `-r`, run before
 the shell starts. `EXPLAIN` shows the stages; `EXPLAIN ANALYZE` runs the
-query and shows them too, but only the client's metrics, as the Lambdas'
-aren't reported yet.
+query and shows them with what each Lambda recorded: its operators'
+metrics, and in each stage's header, each task's time in its Lambda
+(`lambda_time`) and whether it was a cold start.
 
 ## The query example
 

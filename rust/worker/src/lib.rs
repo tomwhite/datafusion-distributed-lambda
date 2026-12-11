@@ -15,6 +15,7 @@ use datafusion::common::{DataFusionError, Result, internal_err};
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::execution::SessionStateBuilder;
 use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
+use datafusion::physical_plan::metrics::MetricsSet;
 use datafusion::physical_plan::{ExecutionPlan, collect, collect_partitioned};
 use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion_distributed::{DistributedCodec, NetworkBoundaryExt};
@@ -24,8 +25,11 @@ use datafusion_proto::bytes::{
 use lambda_runtime::{LambdaEvent, service_fn, tracing};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+use std::time::Instant;
 
+mod metrics;
 pub mod partial_reduce;
+pub use metrics::Metrics;
 mod s3;
 pub use s3::S3Registry;
 
@@ -65,10 +69,7 @@ pub async fn run_stage<W: WorkerSession>() -> std::result::Result<(), lambda_run
     let ctx = context::<W>()?;
     let handler = |event: LambdaEvent<Request>| {
         let ctx = ctx.clone();
-        async move {
-            let partitions = run_task(&ctx, &event.payload.task).await?;
-            Ok::<_, lambda_runtime::Error>(Output { partitions })
-        }
+        async move { Ok::<_, lambda_runtime::Error>(run_task(&ctx, &event.payload.task).await?) }
     };
     lambda_runtime::run(service_fn(handler)).await
 }
@@ -82,6 +83,10 @@ pub struct Task {
     /// partitions, the base64 Arrow IPC streams that make it up.
     #[serde(default)]
     pub inputs: Vec<Vec<Vec<String>>>,
+    /// The task's number in its stage, given back in its [`Output`], so a
+    /// dispatcher can say whose metrics it carries.
+    #[serde(default)]
+    pub number: usize,
 }
 
 /// A task's output, or a combining dispatcher's state.
@@ -89,6 +94,15 @@ pub struct Task {
 pub struct Output {
     /// Each output partition as a base64 Arrow IPC stream.
     pub partitions: Vec<String>,
+    /// The [`Task::number`] of the task this is the output of.
+    #[serde(default)]
+    pub task: usize,
+    #[serde(default)]
+    pub metrics: Metrics,
+    /// A dispatcher's state: the metrics of the leaf tasks it reduced, by
+    /// their [`Task::number`].
+    #[serde(default)]
+    pub leaves: Vec<(usize, Metrics)>,
 }
 
 /// A runtime that reads `s3://` URLs, from any bucket.
@@ -134,8 +148,9 @@ pub fn decode_batches(batches: &str) -> Result<Vec<RecordBatch>> {
 }
 
 /// Run `task`, its network boundaries reading its inputs, returning each of
-/// its output partitions.
-pub async fn run_task(ctx: &SessionContext, task: &Task) -> Result<Vec<String>> {
+/// its output partitions and what DataFusion recorded running it.
+pub async fn run_task(ctx: &SessionContext, task: &Task) -> Result<Output> {
+    let (start, cold, requests) = (Instant::now(), metrics::cold(), s3::Requests::so_far());
     let mut inputs = task.inputs.iter();
     let plan = decode_plan(ctx, &task.plan)?
         .transform_down(|node| {
@@ -161,19 +176,34 @@ pub async fn run_task(ctx: &SessionContext, task: &Task) -> Result<Vec<String>> 
         return internal_err!("more inputs than network boundaries");
     }
     let schema = plan.schema();
-    collect_partitioned(plan, ctx.task_ctx())
+    let partitions = collect_partitioned(Arc::clone(&plan), ctx.task_ctx())
         .await?
         .iter()
         .map(|batches| encode_batches(&schema, batches))
-        .collect()
+        .collect::<Result<_>>()?;
+    let nodes = metrics::plan_metrics(&plan)?;
+    Ok(Output {
+        partitions,
+        task: task.number,
+        metrics: Metrics::new(
+            &nodes,
+            &metrics::task_metrics(
+                start.elapsed(),
+                cold,
+                s3::Requests::so_far().since(requests),
+            ),
+        )?,
+        leaves: vec![],
+    })
 }
 
-/// Run a combine stage's plan over `batches`, in place of the stage it reads.
-pub async fn reduce(
+/// Run a combine stage's plan over `batches`, in place of the stage it reads,
+/// returning its rows and each of its nodes' metrics, in pre-order.
+async fn reduce(
     ctx: &SessionContext,
     plan: &Arc<dyn ExecutionPlan>,
     batches: Vec<RecordBatch>,
-) -> Result<Vec<RecordBatch>> {
+) -> Result<(Vec<RecordBatch>, Vec<MetricsSet>)> {
     let partitions = [batches];
     let plan = Arc::clone(plan)
         .transform_up(|node| {
@@ -184,5 +214,6 @@ pub async fn reduce(
             Ok(Transformed::yes(source as Arc<dyn ExecutionPlan>))
         })?
         .data;
-    collect(plan, ctx.task_ctx()).await
+    let batches = collect(Arc::clone(&plan), ctx.task_ctx()).await?;
+    Ok((batches, metrics::plan_metrics(&plan)?))
 }

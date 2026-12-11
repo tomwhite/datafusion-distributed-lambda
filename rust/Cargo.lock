@@ -1604,7 +1604,7 @@ dependencies = [
 [[package]]
 name = "datafusion-cost-model"
 version = "5.0.0"
-source = "git+https://github.com/datafusion-contrib/datafusion-distributed?rev=b879aae#b879aae27aba949554b536d4a7e92e25f57a7c1d"
+source = "git+https://github.com/tomwhite/datafusion-distributed?branch=dfd-lambda#f856d3a9cd46d8d2ebd85ab6528241ea2e55feec"
 dependencies = [
  "datafusion",
  "itertools 0.14.0",
@@ -1781,7 +1781,7 @@ dependencies = [
 [[package]]
 name = "datafusion-distributed"
 version = "6.0.0"
-source = "git+https://github.com/datafusion-contrib/datafusion-distributed?rev=b879aae#b879aae27aba949554b536d4a7e92e25f57a7c1d"
+source = "git+https://github.com/tomwhite/datafusion-distributed?branch=dfd-lambda#f856d3a9cd46d8d2ebd85ab6528241ea2e55feec"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1849,10 +1849,12 @@ name = "datafusion-distributed-lambda-worker"
 version = "0.1.0"
 dependencies = [
  "arrow",
+ "async-trait",
  "base64 0.22.1",
  "datafusion",
  "datafusion-distributed",
  "datafusion-proto",
+ "futures",
  "lambda_runtime",
  "map-lambda-combiner",
  "object_store",
