@@ -166,6 +166,19 @@ uvx --python 3.12 --from 'map-lambda[deploy]==0.4.0' map-lambda-deploy \
 `--allow-bucket` lets the `stage` workers read the data's bucket. It takes
 the bucket's name, not its `s3://` URL.
 
+### Zarr
+
+`rust/zarr` is a second deployment, for Zarr stores read with
+[zarr-datafusion](https://github.com/stratoscale-io/zarr-datafusion). Its
+Lambdas run zarr-datafusion's operators and functions, so they're built
+with its codec (`ZarrWorkerSession`), in a workspace of their own, and
+deployed beside the default deployment as their own project,
+`datafusion-distributed-lambda-zarr`. Deploy it from `rust/zarr/` as
+above, with that directory's `deploy.toml`, and set `map_lambda.project`
+to that project in the client. It needs zarr-datafusion's `datafusion-56`
+branch checked out beside this one; see
+[rust/zarr/README.md](rust/zarr/README.md) for its tests and example.
+
 ## AI usage
 
 Code and tests were written with AI assistance from Claude.
