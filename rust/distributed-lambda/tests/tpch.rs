@@ -1,0 +1,216 @@
+//! TPC-H queries run in-process through the same plans and encodings as on
+//! Lambda, against the same query single-node.
+//!
+//! Reads the data DFD's own TPC-H tests generate, or `TPCH_DATA`.
+
+use datafusion::arrow::util::pretty::pretty_format_batches;
+use datafusion::common::Result;
+use datafusion::execution::SessionStateBuilder;
+use datafusion::prelude::{SessionConfig, SessionContext};
+use datafusion_distributed::{DistributedExt, display_plan_ascii};
+use datafusion_distributed_lambda::MapLambdaExt;
+use datafusion_distributed_lambda::testing::InProcessExt;
+use url::Url;
+
+const DFD_QUERIES: &str = "../../../datafusion-distributed/testdata/tpch/queries";
+const DFD_TPCH: &str = "../../../datafusion-distributed/testdata/tpch_parquet/scale_factor=0.02/max_file_size=400000/dictionary=pages/sorted=false";
+
+fn data() -> Url {
+    let path = std::env::var("TPCH_DATA").unwrap_or(DFD_TPCH.to_string());
+    let path = std::fs::canonicalize(&path).unwrap_or_else(|_| {
+        panic!("no TPC-H data at {path}: run DFD's tpch tests, or set TPCH_DATA")
+    });
+    Url::from_directory_path(path).unwrap()
+}
+
+async fn session() -> Result<SessionContext> {
+    session_with(SessionConfig::new()).await
+}
+
+/// Uneven, so a dispatcher's group differs from DFD's.
+async fn session_with(config: SessionConfig) -> Result<SessionContext> {
+    let state = SessionStateBuilder::new()
+        .with_default_features()
+        .with_config(config)
+        .with_in_process_planner()?
+        .with_distributed_max_tasks_per_stage(5)?
+        .with_map_lambda_dispatchers(2)?
+        .build();
+    let ctx = SessionContext::from(state);
+    datafusion_distributed_lambda::register_tables(&ctx, &data(), &tables()).await?;
+    Ok(ctx)
+}
+
+fn tables() -> Vec<String> {
+    [
+        "customer", "lineitem", "nation", "orders", "part", "partsupp", "region", "supplier",
+    ]
+    .map(String::from)
+    .to_vec()
+}
+
+/// With and without the files' statistics, which the plans carry when
+/// they're collected.
+async fn check(query: &str) -> Result<()> {
+    for collect in [true, false] {
+        check_in(&session_with(collecting_statistics(collect)).await?, query).await?;
+    }
+    Ok(())
+}
+
+fn collecting_statistics(collect: bool) -> SessionConfig {
+    let mut config = SessionConfig::new();
+    config.options_mut().execution.collect_statistics = collect;
+    config
+}
+
+async fn check_in(ctx: &SessionContext, query: &str) -> Result<()> {
+    let sql = std::fs::read_to_string(format!("../../queries/{query}.sql"))?;
+    let got = ctx.sql(&sql).await?.collect().await?;
+
+    let single = SessionContext::new();
+    datafusion_distributed_lambda::register_tables(&single, &data(), &tables()).await?;
+    let want = single.sql(&sql).await?.collect().await?;
+
+    assert_eq!(
+        pretty_format_batches(&got)?.to_string(),
+        pretty_format_batches(&want)?.to_string()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn q1() -> Result<()> {
+    check("q1").await
+}
+
+#[tokio::test]
+async fn q6() -> Result<()> {
+    check("q6").await
+}
+
+#[tokio::test]
+async fn monthly_sales() -> Result<()> {
+    check("monthly-sales").await
+}
+
+/// A sort's top rows from each leaf task, merged in the head.
+#[tokio::test]
+async fn top_lineitems() -> Result<()> {
+    check("top-lineitems").await
+}
+
+/// An aggregate the reduction tree leaves alone, for its limit, so a
+/// shuffle.
+#[tokio::test]
+async fn status_limit() -> Result<()> {
+    check("status-limit").await
+}
+
+/// Each query's stages run afresh, though they share stage numbers.
+#[tokio::test]
+async fn queries_in_one_session() -> Result<()> {
+    let ctx = session().await?;
+    for query in ["q6", "monthly-sales", "q6"] {
+        check_in(&ctx, query).await?;
+    }
+    Ok(())
+}
+
+/// q4 joins with both sides shuffled, sending their rows through the
+/// client.
+#[tokio::test]
+async fn shuffled_join_is_refused() -> Result<()> {
+    let sql = std::fs::read_to_string(format!("{DFD_QUERIES}/q4.sql"))?;
+    let refused = session()
+        .await?
+        .sql(&sql)
+        .await?
+        .collect()
+        .await
+        .unwrap_err();
+    assert!(refused.to_string().contains("a shuffle of rows"));
+    Ok(())
+}
+
+/// q14 joins through a broadcast, which `Exchange` can't run.
+#[tokio::test]
+async fn q14_is_refused() -> Result<()> {
+    let sql = std::fs::read_to_string("../../queries/q14.sql")?;
+    let refused = session()
+        .await?
+        .sql(&sql)
+        .await?
+        .collect()
+        .await
+        .unwrap_err();
+    assert!(
+        refused
+            .to_string()
+            .contains("NetworkBroadcastExec between stages")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn dispatchers_can_be_set_in_sql() -> Result<()> {
+    let sql = std::fs::read_to_string("../../queries/q6.sql")?;
+    let ctx = session().await?;
+    ctx.sql("SET map_lambda.dispatchers = 3").await?;
+    let plan = ctx.sql(&sql).await?.create_physical_plan().await?;
+    assert!(display_plan_ascii(plan.as_ref(), false).contains("Stage 2 ── tasks=3"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn explain_shows_the_stages() -> Result<()> {
+    let sql = std::fs::read_to_string("../../queries/q6.sql")?;
+    let ctx = session().await?;
+    let batches = ctx.sql(&format!("EXPLAIN {sql}")).await?.collect().await?;
+    let explained = pretty_format_batches(&batches)?.to_string();
+    for boundary in ["input_tasks=2", "input_tasks=5"] {
+        assert!(explained.contains(boundary), "{explained}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_leaf_tasks_must_be_set_to_scan() -> Result<()> {
+    let state = SessionStateBuilder::new()
+        .with_default_features()
+        .with_in_process_planner()?
+        .build();
+    let ctx = SessionContext::from(state);
+    datafusion_distributed_lambda::register_tables(&ctx, &data(), &tables()).await?;
+    ctx.sql("select 1").await?.collect().await?;
+    let refused = ctx
+        .sql("select sum(l_quantity) from lineitem where l_quantity < 24")
+        .await?
+        .collect()
+        .await
+        .unwrap_err();
+    assert!(
+        refused
+            .to_string()
+            .contains("distributed.max_tasks_per_stage")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn what_the_client_holds_runs_there() -> Result<()> {
+    let state = SessionStateBuilder::new()
+        .with_default_features()
+        .with_config(SessionConfig::new().with_information_schema(true))
+        .with_in_process_planner()?
+        .build();
+    let ctx = SessionContext::from(state);
+    for sql in [
+        "SHOW datafusion.execution.batch_size",
+        "SHOW TABLES",
+        "SELECT * FROM (VALUES (1), (2)) t(x)",
+    ] {
+        ctx.sql(sql).await?.collect().await?;
+    }
+    Ok(())
+}

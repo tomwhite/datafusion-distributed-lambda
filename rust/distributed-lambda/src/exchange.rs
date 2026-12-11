@@ -1,0 +1,330 @@
+//! DFD's transport and router, run on a [`Backend`]: DFD routes every task
+//! here, which never dials a worker. It keeps each task's plan, and runs a
+//! stage when the head reads it, first running the stages it reads. A
+//! combine stage, the reduction-tree rule's `PartialReduce` over a leaf
+//! stage, runs with that leaf as one `map_combine` call: the leaf's tasks
+//! as workers, the combine stage's as combining dispatchers. Any other
+//! stage is one `map_unordered` call. A query's plans and outputs are
+//! dropped when DFD closes its coordinator channels, as the query ends.
+
+use crate::{Backend, MapLambdaConfig, external, groups};
+use async_trait::async_trait;
+use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::common::{Result, internal_datafusion_err, internal_err};
+use datafusion::execution::TaskContext;
+use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
+use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
+use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
+use datafusion_distributed::{
+    ChannelResolver, CoordinatorToWorkerMsg, ExecuteTaskRequest, GetWorkerInfoRequest,
+    GetWorkerInfoResponse, MaybeEncoded, NetworkBoundaryExt, NetworkShuffleExec, RouteTaskEvent,
+    RouteTaskEventResponse, RouteTaskHandler, SetPlanRequest, Stage, WorkerChannel,
+    WorkerToCoordinatorMsg,
+};
+use datafusion_distributed_lambda_worker::{self as worker, Output, Task};
+use futures::future::BoxFuture;
+use futures::stream::{self, BoxStream};
+use futures::{FutureExt, StreamExt};
+use http::HeaderMap;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use tokio::sync::OnceCell;
+use url::Url;
+use uuid::Uuid;
+
+/// Every task routed to a URL of its own, and no worker behind any of them.
+#[derive(Clone)]
+pub(crate) struct Exchange(Arc<Inner>);
+
+struct Inner {
+    backend: Arc<dyn Backend>,
+    queries: Mutex<HashMap<Uuid, Query>>,
+}
+
+#[derive(Default)]
+struct Query {
+    stages: HashMap<usize, Arc<StageRun>>,
+    open_channels: usize,
+}
+
+#[derive(Default)]
+struct StageRun {
+    plans: Mutex<Vec<Option<Arc<dyn ExecutionPlan>>>>,
+    /// Run once, however many tasks read it.
+    outputs: OnceCell<Arc<Vec<Output>>>,
+}
+
+/// A network boundary's read of another stage.
+struct Read {
+    stage: usize,
+    shuffle: bool,
+    /// The boundary's partitions in each consumer task.
+    partitions: usize,
+}
+
+impl Exchange {
+    pub(crate) fn new(backend: Arc<dyn Backend>) -> Self {
+        Self(Arc::new(Inner {
+            backend,
+            queries: Mutex::default(),
+        }))
+    }
+
+    fn set_plan(&self, request: SetPlanRequest) -> Result<()> {
+        let MaybeEncoded::Decoded(plan) = request.plan else {
+            return internal_err!("an encoded plan from the coordinator");
+        };
+        let key = request.task_key;
+        let stage = {
+            let mut queries = self.0.queries.lock().unwrap();
+            let query = queries.entry(key.query_id).or_default();
+            query.open_channels += 1;
+            Arc::clone(query.stages.entry(key.stage_id).or_default())
+        };
+        let mut plans = stage.plans.lock().unwrap();
+        plans.resize(request.task_count, None);
+        plans[key.task_number] = Some(plan);
+        Ok(())
+    }
+
+    fn close_channel(&self, query: Uuid) {
+        let mut queries = self.0.queries.lock().unwrap();
+        if let Some(q) = queries.get_mut(&query) {
+            q.open_channels -= 1;
+            if q.open_channels == 0 {
+                queries.remove(&query);
+            }
+        }
+    }
+
+    fn stage(&self, query: Uuid, stage: usize) -> Result<Arc<StageRun>> {
+        let queries = self.0.queries.lock().unwrap();
+        match queries.get(&query).and_then(|q| q.stages.get(&stage)) {
+            Some(run) => Ok(Arc::clone(run)),
+            None => internal_err!("stage {stage} of query {query} was never routed"),
+        }
+    }
+
+    fn plans(&self, query: Uuid, stage: usize) -> Result<Vec<Arc<dyn ExecutionPlan>>> {
+        let plans = self.stage(query, stage)?.plans.lock().unwrap().clone();
+        plans
+            .into_iter()
+            .enumerate()
+            .map(|(task, plan)| {
+                plan.ok_or_else(|| {
+                    internal_datafusion_err!("task {task} of stage {stage} was never routed")
+                })
+            })
+            .collect()
+    }
+
+    fn outputs(
+        &self,
+        query: Uuid,
+        stage: usize,
+        ctx: Arc<TaskContext>,
+    ) -> BoxFuture<'static, Result<Arc<Vec<Output>>>> {
+        let this = self.clone();
+        async move {
+            let run = this.stage(query, stage)?;
+            let outputs = run.outputs.get_or_try_init(|| this.run(query, stage, ctx));
+            Ok(Arc::clone(outputs.await?))
+        }
+        .boxed()
+    }
+
+    async fn run(
+        &self,
+        query: Uuid,
+        stage: usize,
+        ctx: Arc<TaskContext>,
+    ) -> Result<Arc<Vec<Output>>> {
+        let cfg = ctx.session_config();
+        let Some(options) = cfg.options().extensions.get::<MapLambdaConfig>().cloned() else {
+            return internal_err!("no map_lambda options");
+        };
+        let plans = self.plans(query, stage)?;
+        if let Some(leaf) = self.combined_leaf(query, &plans[0])? {
+            let leaves = self
+                .plans(query, leaf)?
+                .into_iter()
+                .map(|plan| {
+                    let plan = worker::encode_plan(cfg, plan)?;
+                    Ok(Task {
+                        plan,
+                        inputs: vec![],
+                    })
+                })
+                .collect::<Result<_>>()?;
+            let combine = worker::encode_plan(cfg, Arc::clone(&plans[0]))?;
+            let states = self
+                .0
+                .backend
+                .map_combine(leaves, combine, plans.len(), options);
+            return Ok(Arc::new(states.await?));
+        }
+        let mut tasks = Vec::with_capacity(plans.len());
+        for (index, plan) in plans.iter().enumerate() {
+            let inputs = self.inputs(query, plan, index, plans.len(), &ctx).await?;
+            let plan = worker::encode_plan(cfg, Arc::clone(plan))?;
+            tasks.push(Task { plan, inputs });
+        }
+        Ok(Arc::new(self.0.backend.map(tasks, options).await?))
+    }
+
+    /// The leaf stage `plan` reduces, if it is a combine stage's: a
+    /// `PartialReduce` reading, through a coalesce, one stage that reads
+    /// none.
+    fn combined_leaf(&self, query: Uuid, plan: &Arc<dyn ExecutionPlan>) -> Result<Option<usize>> {
+        let reduces = plan
+            .downcast_ref::<AggregateExec>()
+            .is_some_and(|a| *a.mode() == AggregateMode::PartialReduce);
+        match (reduces, &reads(plan)?[..]) {
+            (true, [read])
+                if !read.shuffle && reads(&self.plans(query, read.stage)?[0])?.is_empty() =>
+            {
+                Ok(Some(read.stage))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// The inputs of task `index` of `tasks`, for each network boundary in
+    /// `plan`.
+    async fn inputs(
+        &self,
+        query: Uuid,
+        plan: &Arc<dyn ExecutionPlan>,
+        index: usize,
+        tasks: usize,
+        ctx: &Arc<TaskContext>,
+    ) -> Result<Vec<Vec<Vec<String>>>> {
+        let mut inputs = Vec::new();
+        for read in reads(plan)? {
+            let producers = self.outputs(query, read.stage, Arc::clone(ctx)).await?;
+            let mut partitions: Vec<Vec<String>> = match read.shuffle {
+                // Consumer task `index` owns this run of each producer's
+                // hash partitions.
+                true => (index * read.partitions..(index + 1) * read.partitions)
+                    .map(|p| producers.iter().map(|o| partition(o, p)).collect())
+                    .collect::<Result<_>>()?,
+                // And of a coalesce, every partition of its group of
+                // producers.
+                false => groups(producers.iter().collect(), tasks)
+                    .swap_remove(index)
+                    .into_iter()
+                    .flat_map(|o| o.partitions.iter().map(|p| vec![p.clone()]))
+                    .collect(),
+            };
+            if partitions.len() > read.partitions {
+                return internal_err!("{} partitions for {}", partitions.len(), read.partitions);
+            }
+            partitions.resize(read.partitions, Vec::new());
+            inputs.push(partitions);
+        }
+        Ok(inputs)
+    }
+}
+
+fn partition(output: &Output, p: usize) -> Result<String> {
+    match output.partitions.get(p) {
+        Some(partition) => Ok(partition.clone()),
+        None => internal_err!("no partition {p}"),
+    }
+}
+
+/// What `plan` reads from other stages, in pre-order.
+fn reads(plan: &Arc<dyn ExecutionPlan>) -> Result<Vec<Read>> {
+    let mut reads = Vec::new();
+    plan.apply(|node| {
+        let Some(boundary) = node.as_network_boundary() else {
+            return Ok(TreeNodeRecursion::Continue);
+        };
+        let Stage::Remote(stage) = boundary.input_stage() else {
+            return internal_err!("a local stage once routed");
+        };
+        reads.push(Read {
+            stage: stage.num,
+            shuffle: node.is::<NetworkShuffleExec>(),
+            partitions: node.output_partitioning().partition_count(),
+        });
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    Ok(reads)
+}
+
+#[async_trait]
+impl RouteTaskHandler for Exchange {
+    async fn handle(&self, ev: RouteTaskEvent<'_>) -> Option<Result<RouteTaskEventResponse>> {
+        let key = ev.task_key;
+        let url = format!(
+            "map-lambda://{}/stage-{}/task-{}",
+            key.query_id, key.stage_id, key.task_number
+        );
+        Some(match Url::parse(&url) {
+            Ok(url) => ev.dialer.dial(url).await,
+            Err(e) => Err(external(e)),
+        })
+    }
+}
+
+#[async_trait]
+impl ChannelResolver for Exchange {
+    async fn get_worker_client_for_url(&self, _: &Url) -> Result<Box<dyn WorkerChannel>> {
+        Ok(Box::new(self.clone()))
+    }
+}
+
+#[async_trait]
+impl WorkerChannel for Exchange {
+    async fn coordinator_channel(
+        &mut self,
+        _: HeaderMap,
+        set_plan_request: SetPlanRequest,
+        from_coordinator: BoxStream<'static, CoordinatorToWorkerMsg>,
+        _: ExecutionPlanMetricsSet,
+        _: &Arc<TaskContext>,
+    ) -> Result<BoxStream<'static, Result<WorkerToCoordinatorMsg>>> {
+        let query = set_plan_request.task_key.query_id;
+        self.set_plan(set_plan_request)?;
+        let this = self.clone();
+        tokio::spawn(async move {
+            from_coordinator.for_each(|_| async {}).await;
+            this.close_channel(query);
+        });
+        Ok(stream::empty().boxed())
+    }
+
+    async fn execute_task(
+        &mut self,
+        _: HeaderMap,
+        request: ExecuteTaskRequest,
+        _: ExecutionPlanMetricsSet,
+        task_ctx: &Arc<TaskContext>,
+    ) -> Result<Vec<BoxStream<'static, Result<RecordBatch>>>> {
+        let key = request.task_key;
+        let outputs = self
+            .outputs(key.query_id, key.stage_id, Arc::clone(task_ctx))
+            .await?;
+        let Some(output) = outputs.get(key.task_number) else {
+            return internal_err!("no output from task {}", key.task_number);
+        };
+        (request.target_partition_start..request.target_partition_end)
+            .map(|p| {
+                // A combine task with no leaves to reduce has no state.
+                let batches = match output.partitions.get(p) {
+                    Some(partition) => worker::decode_batches(partition)?,
+                    None => vec![],
+                };
+                Ok(stream::iter(batches.into_iter().map(Ok)).boxed())
+            })
+            .collect()
+    }
+
+    async fn get_worker_info(&mut self, _: GetWorkerInfoRequest) -> Result<GetWorkerInfoResponse> {
+        Ok(GetWorkerInfoResponse {
+            version: String::new(),
+        })
+    }
+}

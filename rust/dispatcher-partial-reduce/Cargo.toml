@@ -1,0 +1,10 @@
+[package]
+name = "dispatcher-partial-reduce"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+datafusion-distributed-lambda-worker = { path = "../worker" }
+lambda_runtime = "1.0.1"
+map-lambda-dispatcher = { git = "https://github.com/tomwhite/map-lambda", tag = "v0.4.0" }
+tokio = { workspace = true }

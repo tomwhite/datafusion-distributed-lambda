@@ -1,0 +1,17 @@
+# map-lambda's deploy spec for the lambdas in this workspace.
+project = "datafusion-distributed-lambda"
+workspace = "."
+
+[combiners.partial-reduce]
+
+[functions.stage]
+memory = 3538
+timeout = 900
+
+[[functions.stage.bucket_access]]
+action = ["s3:GetObject"]
+resource = "arn:aws:s3:::{bucket}/*"
+
+[[functions.stage.bucket_access]]
+action = ["s3:ListBucket"]
+resource = "arn:aws:s3:::{bucket}"

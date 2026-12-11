@@ -1,0 +1,12 @@
+[package]
+name = "dispatcher"
+version = "0.1.0"
+edition = "2024"
+
+# The dispatcher itself lives in map-lambda, but build it here so that `cargo
+# lambda watch` can serve it alongside the stage worker.
+
+[dependencies]
+lambda_runtime = "1.0.1"
+map-lambda-dispatcher = { git = "https://github.com/tomwhite/map-lambda", tag = "v0.4.0" }
+tokio = { workspace = true }

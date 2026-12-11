@@ -1,0 +1,9 @@
+[package]
+name = "stage"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+datafusion-distributed-lambda-worker = { path = "../worker" }
+lambda_runtime = "1.0.1"
+tokio = { workspace = true }

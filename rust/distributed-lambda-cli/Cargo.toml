@@ -1,0 +1,18 @@
+[package]
+name = "datafusion-distributed-lambda-cli"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+datafusion = { workspace = true }
+datafusion-cli = { version = "56", default-features = false }
+datafusion-distributed-lambda = { path = "../distributed-lambda" }
+dirs = "6"
+env_logger = "0.11"
+map-lambda-client = { git = "https://github.com/tomwhite/map-lambda", tag = "v0.4.0" }
+tokio = { workspace = true }
+
+[[bin]]
+name = "dfl"
+path = "src/main.rs"

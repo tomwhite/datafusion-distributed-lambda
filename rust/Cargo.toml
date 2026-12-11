@@ -1,0 +1,24 @@
+[workspace]
+resolver = "2"
+members = ["distributed-lambda", "distributed-lambda-cli", "dispatcher", "dispatcher-partial-reduce", "stage", "worker"]
+# What `cargo lambda watch` serves.
+default-members = ["dispatcher", "dispatcher-partial-reduce", "stage"]
+
+[workspace.dependencies]
+arrow = { version = "60", features = ["ipc"] }
+base64 = "0.22"
+datafusion = "56"
+datafusion-proto = "56"
+datafusion-distributed = { version = "6.0.0", default-features = false, features = ["parquet", "sql"] }
+futures = "0.3"
+object_store = { version = "0.14", features = ["aws"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+url = "2"
+
+[profile.release]
+strip = true
+
+[patch.crates-io]
+datafusion-distributed = { git = "https://github.com/datafusion-contrib/datafusion-distributed", rev = "b879aae" }

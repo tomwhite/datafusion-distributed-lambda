@@ -1,0 +1,20 @@
+[package]
+name = "datafusion-distributed-lambda"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+async-trait = "0.1"
+datafusion = { workspace = true }
+datafusion-distributed = { workspace = true }
+futures = { workspace = true }
+http = "1"
+map-lambda-client = { git = "https://github.com/tomwhite/map-lambda", tag = "v0.4.0" }
+serde_json = { workspace = true }
+datafusion-distributed-lambda-worker = { path = "../worker" }
+tokio = { workspace = true, features = ["sync"] }
+url = { workspace = true }
+uuid = "1"
+
+[dev-dependencies]
+clap = { version = "4", features = ["derive"] }

@@ -1,0 +1,245 @@
+//! A session that plans with DFD and runs each stage on map-lambda, as
+//! [`MapLambdaExt::with_map_lambda_planner`] sets it up.
+
+use crate::exchange::Exchange;
+use crate::reduction_tree::ReductionTree;
+use crate::{Backend, OnLambda};
+use async_trait::async_trait;
+use datafusion::catalog::Session;
+use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::common::{Result, extensions_options, internal_err, not_impl_err, plan_err};
+use datafusion::config::{ConfigExtension, ConfigOptions};
+use datafusion::datasource::memory::{DataSourceExec, MemorySourceConfig};
+use datafusion::execution::SessionStateBuilder;
+use datafusion::execution::context::QueryPlanner;
+use datafusion::logical_expr::LogicalPlan;
+use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
+use datafusion::physical_plan::empty::EmptyExec;
+use datafusion::physical_plan::explain::ExplainExec;
+use datafusion::physical_plan::placeholder_row::PlaceholderRowExec;
+use datafusion::physical_plan::repartition::RepartitionExec;
+use datafusion::physical_plan::streaming::StreamingTableExec;
+use datafusion::prelude::SessionConfig;
+use datafusion_distributed::{
+    DistributedConfig, DistributedExt, DistributedLeafExec, NetworkBoundaryExt,
+    NetworkCoalesceExec, NetworkShuffleExec, SessionStateBuilderExt, WorkerResolver,
+};
+use std::sync::Arc;
+use url::Url;
+
+extensions_options! {
+    /// map-lambda's options, set as `map_lambda.*`.
+    pub struct MapLambdaConfig {
+        /// The combine stage's tasks: how many dispatchers. At least two, as
+        /// DFD folds a one-task stage into the stage above it.
+        pub dispatchers: usize, default = 2
+        /// The project the lambdas were deployed as, which prefixes their
+        /// names on AWS. Must match the project in `rust/deploy.toml`.
+        pub project: String, default = "datafusion-distributed-lambda".to_string()
+        /// A `cargo lambda watch` to call, such as `http://localhost:9000`,
+        /// rather than AWS.
+        pub endpoint_url: Option<String>, default = None
+    }
+}
+
+impl ConfigExtension for MapLambdaConfig {
+    const PREFIX: &'static str = "map_lambda";
+}
+
+impl MapLambdaConfig {
+    fn ensure_in_config(cfg: &mut SessionConfig) {
+        let extensions = &mut cfg.options_mut().extensions;
+        if extensions.get::<Self>().is_none() {
+            extensions.insert(Self::default());
+        }
+    }
+}
+
+pub trait MapLambdaExt: Sized {
+    /// Plan with DFD, and run each stage on Lambda. The leaf stage's tasks
+    /// are DFD's `max_tasks_per_stage`, which must be set. A query that
+    /// can't run this way is refused while it's planned.
+    fn with_map_lambda_planner(self) -> Self;
+
+    /// Sets [`MapLambdaConfig::dispatchers`].
+    fn with_map_lambda_dispatchers(self, dispatchers: usize) -> Result<Self>;
+
+    /// Sets [`MapLambdaConfig::project`].
+    fn with_map_lambda_project(self, project: &str) -> Result<Self>;
+
+    /// Sets [`MapLambdaConfig::endpoint_url`].
+    fn with_map_lambda_endpoint_url(self, endpoint_url: &str) -> Result<Self>;
+}
+
+impl MapLambdaExt for SessionStateBuilder {
+    fn with_map_lambda_planner(self) -> Self {
+        with_planner(self, Arc::new(OnLambda::default()))
+    }
+
+    fn with_map_lambda_dispatchers(self, dispatchers: usize) -> Result<Self> {
+        Ok(set(self, |options| options.dispatchers = dispatchers))
+    }
+
+    fn with_map_lambda_project(self, project: &str) -> Result<Self> {
+        Ok(set(self, |options| options.project = project.to_string()))
+    }
+
+    fn with_map_lambda_endpoint_url(self, endpoint_url: &str) -> Result<Self> {
+        Ok(set(self, |options| {
+            options.endpoint_url = Some(endpoint_url.to_string())
+        }))
+    }
+}
+
+fn set(
+    mut builder: SessionStateBuilder,
+    change: impl FnOnce(&mut MapLambdaConfig),
+) -> SessionStateBuilder {
+    let cfg = builder.config().get_or_insert_default();
+    MapLambdaConfig::ensure_in_config(cfg);
+    if let Some(options) = cfg.options_mut().extensions.get_mut::<MapLambdaConfig>() {
+        change(options);
+    }
+    builder
+}
+
+/// DFD's planner, set up to run each stage with `backend`.
+pub(crate) fn with_planner(
+    builder: SessionStateBuilder,
+    backend: Arc<dyn Backend>,
+) -> SessionStateBuilder {
+    let exchange = Exchange::new(backend);
+    let mut builder = builder
+        .with_physical_optimizer_rule(Arc::new(ReductionTree))
+        .with_distributed_planner()
+        .with_distributed_worker_resolver(NoWorkers)
+        .with_distributed_channel_resolver(exchange.clone())
+        .with_distributed_route_task_handler(exchange);
+    let cfg = builder.config().get_or_insert_default();
+    MapLambdaConfig::ensure_in_config(cfg);
+    if let Some(d_cfg) = cfg.options_mut().extensions.get_mut::<DistributedConfig>() {
+        // DFD asks for no more tasks than the bytes scanned justify.
+        d_cfg.file_scan_config_bytes_per_partition = 1;
+        // `Exchange` reads a shuffle's partitions as a direct shuffle lays
+        // them out.
+        d_cfg.two_step_shuffle_fanout_threshold = usize::MAX;
+    }
+    let prev = std::mem::take(builder.query_planner());
+    builder.with_query_planner(Arc::new(MapLambdaQueryPlanner { prev }))
+}
+
+/// The leaf stage's tasks, and the combine stage's, for a session set up
+/// [`MapLambdaExt::with_map_lambda_planner`].
+pub(crate) fn tasks(options: &ConfigOptions) -> Result<(usize, usize)> {
+    let (Some(d_cfg), Some(map_lambda)) = (
+        options.extensions.get::<DistributedConfig>(),
+        options.extensions.get::<MapLambdaConfig>(),
+    ) else {
+        return internal_err!("a session not set up with_map_lambda_planner");
+    };
+    if d_cfg.max_tasks_per_stage == 0 {
+        // With no workers to count, DFD would make every stage one task.
+        return plan_err!("set distributed.max_tasks_per_stage: the leaf stage's tasks");
+    }
+    if map_lambda.dispatchers < 2 {
+        return not_impl_err!("a combine stage of fewer than two dispatchers");
+    }
+    Ok((d_cfg.max_tasks_per_stage, map_lambda.dispatchers))
+}
+
+/// Whether `plan` reads anything, so needs its stages' tasks: other
+/// statements, such as `SET` or `CREATE EXTERNAL TABLE`, are planned too.
+pub(crate) fn scans(plan: &Arc<dyn ExecutionPlan>) -> Result<bool> {
+    plan.exists(|node| Ok(is_scan(node)))
+}
+
+/// Whether `node` reads data: any leaf, such as a `DataSourceExec` or an
+/// extension's own scan, but those whose rows are already in the client,
+/// such as `EXPLAIN`'s plan text, `VALUES` or `information_schema`.
+pub(crate) fn is_scan(node: &Arc<dyn ExecutionPlan>) -> bool {
+    let in_client = node.is::<EmptyExec>()
+        || node.is::<PlaceholderRowExec>()
+        || node.is::<ExplainExec>()
+        || node.is::<StreamingTableExec>()
+        || node
+            .downcast_ref::<DataSourceExec>()
+            .is_some_and(|d| d.data_source().is::<MemorySourceConfig>());
+    let leaf = node.children().is_empty() && !in_client;
+    leaf || node.is::<DistributedLeafExec>()
+}
+
+/// DFD's planner, then refusing what can't run.
+#[derive(Debug)]
+struct MapLambdaQueryPlanner {
+    prev: Option<Arc<dyn QueryPlanner + Send + Sync>>,
+}
+
+#[async_trait]
+impl QueryPlanner for MapLambdaQueryPlanner {
+    async fn create_physical_plan(
+        &self,
+        logical_plan: &LogicalPlan,
+        session: &dyn Session,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let Some(prev) = &self.prev else {
+            return internal_err!("no distributed planner to wrap");
+        };
+        let plan = prev.create_physical_plan(logical_plan, session).await?;
+        refuse_what_cant_run(&plan)?;
+        Ok(plan)
+    }
+}
+
+/// Refuses a plan whose head would scan anything, as the client runs it,
+/// or whose stages meet in a way [`Exchange`] can't run. A shuffle passes
+/// through the client, so only partial aggregates may be shuffled, not
+/// rows.
+fn refuse_what_cant_run(plan: &Arc<dyn ExecutionPlan>) -> Result<()> {
+    plan.apply(|node| {
+        let supported = node.is::<NetworkCoalesceExec>() || node.is::<NetworkShuffleExec>();
+        if node.is_network_boundary() && !supported {
+            return not_impl_err!("{} between stages", node.name());
+        }
+        if node.is::<NetworkShuffleExec>() && !shuffles_partial_aggregate(node) {
+            return not_impl_err!("a shuffle of rows, which would pass through the client");
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    let mut scans_in_head = false;
+    plan.apply(|node| {
+        if node.is_network_boundary() {
+            return Ok(TreeNodeRecursion::Jump);
+        }
+        scans_in_head = is_scan(node);
+        Ok(match scans_in_head {
+            true => TreeNodeRecursion::Stop,
+            false => TreeNodeRecursion::Continue,
+        })
+    })?;
+    if scans_in_head {
+        return not_impl_err!("a plan whose head scans, which the client would run");
+    }
+    Ok(())
+}
+
+/// Whether `shuffle`'s producer stage hashes a partial aggregate's output.
+fn shuffles_partial_aggregate(shuffle: &Arc<dyn ExecutionPlan>) -> bool {
+    let [producer] = shuffle.children()[..] else {
+        return false;
+    };
+    producer
+        .downcast_ref::<RepartitionExec>()
+        .and_then(|r| r.input().downcast_ref::<AggregateExec>())
+        .is_some_and(|a| *a.mode() == AggregateMode::Partial)
+}
+
+/// DFD insists on one, but [`Exchange`] routes every task without it.
+#[derive(Debug)]
+struct NoWorkers;
+
+impl WorkerResolver for NoWorkers {
+    fn get_urls(&self) -> Result<Vec<Url>> {
+        Ok(vec![])
+    }
+}
