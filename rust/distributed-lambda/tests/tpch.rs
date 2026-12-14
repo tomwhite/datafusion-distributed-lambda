@@ -8,11 +8,11 @@ use datafusion::common::Result;
 use datafusion::execution::SessionStateBuilder;
 use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion_distributed::{DistributedExt, display_plan_ascii};
-use datafusion_distributed_lambda::MapLambdaExt;
 use datafusion_distributed_lambda::testing::InProcessExt;
+use datafusion_distributed_lambda::{MapLambdaExt, StageCalls};
+use std::sync::Arc;
 use url::Url;
 
-const DFD_QUERIES: &str = "../../../datafusion-distributed/testdata/tpch/queries";
 const DFD_TPCH: &str = "../../../datafusion-distributed/testdata/tpch_parquet/scale_factor=0.02/max_file_size=400000/dictionary=pages/sorted=false";
 
 fn data() -> Url {
@@ -121,7 +121,7 @@ async fn queries_in_one_session() -> Result<()> {
 /// client.
 #[tokio::test]
 async fn shuffled_join_is_refused() -> Result<()> {
-    let sql = std::fs::read_to_string(format!("{DFD_QUERIES}/q4.sql"))?;
+    let sql = std::fs::read_to_string("../../queries/q4.sql")?;
     let refused = session()
         .await?
         .sql(&sql)
@@ -233,5 +233,28 @@ async fn explain_analyze_shows_the_lambdas_metrics() -> Result<()> {
     }
     assert!(explained.contains("bytes_scanned="));
     assert!(explained.contains("mode=PartialReduce"));
+    Ok(())
+}
+
+/// A session collecting its stage calls gets one per call: for q6, one
+/// combine of the leaf stage's tasks.
+#[tokio::test]
+async fn stage_calls_are_recorded() -> Result<()> {
+    let calls = Arc::new(StageCalls::default());
+    let state = SessionStateBuilder::new()
+        .with_default_features()
+        .with_config(SessionConfig::new().with_extension(Arc::clone(&calls)))
+        .with_in_process_planner()?
+        .with_distributed_max_tasks_per_stage(5)?
+        .with_map_lambda_dispatchers(2)?
+        .build();
+    let ctx = SessionContext::from(state);
+    datafusion_distributed_lambda::register_tables(&ctx, &data(), &tables()).await?;
+    let sql = std::fs::read_to_string("../../queries/q6.sql")?;
+    ctx.sql(&sql).await?.collect().await?;
+    let calls = calls.take();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!((calls[0].leaf_stage, calls[0].tasks), (Some(1), 5));
+    assert!(calls[0].start <= calls[0].end);
     Ok(())
 }

@@ -24,10 +24,15 @@ use datafusion_distributed_lambda_worker::partial_reduce::Reducer;
 use datafusion_distributed_lambda_worker::{self as worker, Output, Task};
 use futures::future::BoxFuture;
 use futures::{FutureExt, StreamExt};
-use map_lambda_client::{Combine, Invoker, Partitioning, Session, Settings};
+use map_lambda_client::{
+    Chunks, Combine, DispatcherStats, InvocationStats, Invoker, Partitioning, Record, Session,
+    Settings,
+};
+use serde::Serialize;
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 use url::Url;
 
 mod exchange;
@@ -36,6 +41,105 @@ mod reduction_tree;
 
 pub use datafusion_distributed_lambda_worker::runtime_env;
 pub use planner::{MapLambdaConfig, MapLambdaExt};
+
+/// map-lambda's records of each stage a session runs, collected when the
+/// session's config has one as an extension:
+/// `SessionConfig::with_extension(Arc::new(StageCalls::default()))`.
+#[derive(Debug, Default)]
+pub struct StageCalls(Mutex<Vec<StageCall>>);
+
+impl StageCalls {
+    /// The calls since the last `take`, in the order they finished.
+    pub fn take(&self) -> Vec<StageCall> {
+        std::mem::take(&mut *self.0.lock().unwrap())
+    }
+
+    pub(crate) fn push(&self, call: StageCall) {
+        self.0.lock().unwrap().push(call);
+    }
+}
+
+/// One stage's map-lambda call. A combine is one call for two stages: its
+/// leaf stage's tasks as the workers, and its own as the dispatchers.
+#[derive(Debug, Clone, Serialize)]
+pub struct StageCall {
+    pub stage: usize,
+    /// The stage whose tasks were the workers, if not `stage`'s own.
+    pub leaf_stage: Option<usize>,
+    /// The workers.
+    pub tasks: usize,
+    /// When the client started the call and when it had every output, as
+    /// epoch seconds.
+    pub start: f64,
+    pub end: f64,
+    /// One per worker invocation, as map-lambda's `invocation_stats`.
+    pub invocations: Vec<Record<InvocationStats>>,
+    /// One per dispatcher, as map-lambda's `dispatcher_stats`.
+    pub dispatchers: Vec<Record<DispatcherStats>>,
+    /// One per dispatcher, as the client sent it, in the order their streams
+    /// ended.
+    pub requests: Vec<DispatcherRequest>,
+}
+
+/// A dispatcher's request, timed in epoch seconds by the client.
+#[derive(Debug, Clone, Serialize)]
+pub struct DispatcherRequest {
+    pub bytes: usize,
+    pub sent: f64,
+    /// When Lambda's response began.
+    pub responded: f64,
+    /// When the dispatcher's stream ended.
+    pub ended: f64,
+}
+
+type Requests = Arc<Mutex<Vec<DispatcherRequest>>>;
+
+/// Times each dispatcher's request through `inner`.
+struct Timed {
+    inner: Arc<dyn Invoker>,
+    requests: Requests,
+}
+
+impl Invoker for Timed {
+    fn invoke_streaming<'a>(
+        &'a self,
+        function_name: &'a str,
+        payload: Vec<u8>,
+    ) -> BoxFuture<'a, Result<Chunks, map_lambda_client::Error>> {
+        async move {
+            let bytes = payload.len();
+            let sent = epoch_seconds();
+            let chunks = self.inner.invoke_streaming(function_name, payload).await?;
+            let responded = epoch_seconds();
+            let requests = Arc::clone(&self.requests);
+            let ended = futures::stream::once(async move {
+                requests.lock().unwrap().push(DispatcherRequest {
+                    bytes,
+                    sent,
+                    responded,
+                    ended: epoch_seconds(),
+                });
+            })
+            .filter_map(|()| async { None });
+            Ok(chunks.chain(ended).boxed())
+        }
+        .boxed()
+    }
+
+    fn invoke_detached<'a>(
+        &'a self,
+        function_name: &'a str,
+        payload: Vec<u8>,
+    ) -> BoxFuture<'a, Result<(), map_lambda_client::Error>> {
+        self.inner.invoke_detached(function_name, payload)
+    }
+}
+
+pub(crate) fn epoch_seconds() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64())
+}
 
 /// For tests, and trying a query out without Lambda.
 pub mod testing {
@@ -80,7 +184,8 @@ pub(crate) trait Backend: Send + Sync {
         &self,
         tasks: Vec<Task>,
         options: MapLambdaConfig,
-    ) -> BoxFuture<'static, Result<Vec<Output>>>;
+        stats: bool,
+    ) -> BoxFuture<'static, Result<Ran>>;
 
     /// Run the leaf tasks and combine their outputs in `dispatchers` groups
     /// of consecutive `leaves`, as [`groups`] makes them. Returns each
@@ -92,7 +197,17 @@ pub(crate) trait Backend: Send + Sync {
         combine: String,
         dispatchers: usize,
         options: MapLambdaConfig,
-    ) -> BoxFuture<'static, Result<Vec<Output>>>;
+        stats: bool,
+    ) -> BoxFuture<'static, Result<Ran>>;
+}
+
+/// A call's outputs, and with `stats`, map-lambda's records of it.
+#[derive(Default)]
+pub(crate) struct Ran {
+    pub(crate) outputs: Vec<Output>,
+    pub(crate) invocations: Vec<Record<InvocationStats>>,
+    pub(crate) dispatchers: Vec<Record<DispatcherStats>>,
+    pub(crate) requests: Vec<DispatcherRequest>,
 }
 
 /// Each endpoint's invoker.
@@ -108,13 +223,15 @@ pub(crate) struct OnLambda {
 }
 
 /// A session for one call of `tasks` tasks, all at once: map-lambda fixes a
-/// session's dispatchers, and runs 100 at once unless told otherwise.
+/// session's dispatchers, and runs 100 at once unless told otherwise. With
+/// `stats`, its dispatchers' requests are timed into the `Requests`.
 async fn session(
     invokers: Invokers,
     options: MapLambdaConfig,
     tasks: usize,
     dispatchers: Option<usize>,
-) -> Session {
+    stats: bool,
+) -> (Session, Requests) {
     let endpoint = options.endpoint_url;
     let connected = invokers.lock().unwrap().get(&endpoint).cloned();
     let invoker = match connected {
@@ -131,11 +248,23 @@ async fn session(
     let mut settings = Settings::default();
     settings.project = Some(options.project);
     settings.concurrency = tasks.max(1);
+    settings.return_stats = stats;
     if let Some(dispatchers) = dispatchers {
         settings.dispatchers = Some(dispatchers);
         settings.partitioning = Partitioning::Contiguous;
     }
-    Session::new(invoker, endpoint).with_settings(settings)
+    let requests = Requests::default();
+    let invoker: Arc<dyn Invoker> = match stats {
+        true => Arc::new(Timed {
+            inner: invoker,
+            requests: Arc::clone(&requests),
+        }),
+        false => invoker,
+    };
+    (
+        Session::new(invoker, endpoint).with_settings(settings),
+        requests,
+    )
 }
 
 impl Backend for OnLambda {
@@ -143,26 +272,34 @@ impl Backend for OnLambda {
         &self,
         tasks: Vec<Task>,
         options: MapLambdaConfig,
-    ) -> BoxFuture<'static, Result<Vec<Output>>> {
+        stats: bool,
+    ) -> BoxFuture<'static, Result<Ran>> {
         let invokers = Arc::clone(&self.invokers);
         async move {
-            let session = session(invokers, options, tasks.len(), None).await;
+            let (session, requests) = session(invokers, options, tasks.len(), None, stats).await;
             let count = tasks.len();
-            let mut outputs = session
+            let mut batches = session
                 .map_unordered("stage", to_values(&tasks)?, "task", Map::new())
-                .map_err(external)?
-                .outputs();
+                .map_err(external)?;
             let mut done = vec![None; count];
-            while let Some(output) = outputs.next().await {
-                let (index, output) = output.map_err(external)?;
-                done[index] = Some(serde_json::from_str(output.get()).map_err(external)?);
+            let mut ran = Ran::default();
+            while let Some(batch) = batches.next().await {
+                let batch = batch.map_err(external)?;
+                for (index, output) in batch.outputs {
+                    done[index] = Some(serde_json::from_str(output.get()).map_err(external)?);
+                }
+                ran.invocations.extend(batch.invocation_stats);
+                ran.dispatchers.extend(batch.dispatcher_stats);
             }
-            done.into_iter()
+            ran.requests = std::mem::take(&mut *requests.lock().unwrap());
+            ran.outputs = done
+                .into_iter()
                 .enumerate()
                 .map(|(i, output)| {
                     output.ok_or_else(|| internal_datafusion_err!("no output from task {i}"))
                 })
-                .collect()
+                .collect::<Result<_>>()?;
+            Ok(ran)
         }
         .boxed()
     }
@@ -173,10 +310,12 @@ impl Backend for OnLambda {
         combine: String,
         dispatchers: usize,
         options: MapLambdaConfig,
-    ) -> BoxFuture<'static, Result<Vec<Output>>> {
+        stats: bool,
+    ) -> BoxFuture<'static, Result<Ran>> {
         let invokers = Arc::clone(&self.invokers);
         async move {
-            let session = session(invokers, options, leaves.len(), Some(dispatchers)).await;
+            let (session, requests) =
+                session(invokers, options, leaves.len(), Some(dispatchers), stats).await;
             let combine = Combine {
                 combiner: worker::partial_reduce::NAME.to_string(),
                 config: json!({ "plan": combine }),
@@ -184,14 +323,21 @@ impl Backend for OnLambda {
             let mut batches = session
                 .map_combine("stage", to_values(&leaves)?, "task", Map::new(), combine)
                 .map_err(external)?;
-            let mut states = vec![Output::default(); dispatchers];
+            let mut ran = Ran {
+                outputs: vec![Output::default(); dispatchers],
+                ..Ran::default()
+            };
             while let Some(batch) = batches.next().await {
-                for state in batch.map_err(external)?.states {
-                    states[state.partition] =
+                let batch = batch.map_err(external)?;
+                for state in batch.states {
+                    ran.outputs[state.partition] =
                         serde_json::from_str(state.state.get()).map_err(external)?;
                 }
+                ran.invocations.extend(batch.invocation_stats);
+                ran.dispatchers.extend(batch.dispatcher_stats);
             }
-            Ok(states)
+            ran.requests = std::mem::take(&mut *requests.lock().unwrap());
+            Ok(ran)
         }
         .boxed()
     }
@@ -209,14 +355,22 @@ fn to_values(tasks: &[Task]) -> Result<Vec<Value>> {
 pub(crate) struct InProcess(pub(crate) SessionContext);
 
 impl Backend for InProcess {
-    fn map(&self, tasks: Vec<Task>, _: MapLambdaConfig) -> BoxFuture<'static, Result<Vec<Output>>> {
+    fn map(
+        &self,
+        tasks: Vec<Task>,
+        _: MapLambdaConfig,
+        _: bool,
+    ) -> BoxFuture<'static, Result<Ran>> {
         let ctx = self.0.clone();
         async move {
             let mut outputs = Vec::with_capacity(tasks.len());
             for task in &tasks {
                 outputs.push(worker::run_task(&ctx, task).await?);
             }
-            Ok(outputs)
+            Ok(Ran {
+                outputs,
+                ..Ran::default()
+            })
         }
         .boxed()
     }
@@ -227,7 +381,8 @@ impl Backend for InProcess {
         combine: String,
         dispatchers: usize,
         _: MapLambdaConfig,
-    ) -> BoxFuture<'static, Result<Vec<Output>>> {
+        _: bool,
+    ) -> BoxFuture<'static, Result<Ran>> {
         let ctx = self.0.clone();
         async move {
             let mut states = Vec::with_capacity(dispatchers);
@@ -240,7 +395,10 @@ impl Backend for InProcess {
                 }
                 states.push(reducer.finish().await?.unwrap_or_default());
             }
-            Ok(states)
+            Ok(Ran {
+                outputs: states,
+                ..Ran::default()
+            })
         }
         .boxed()
     }

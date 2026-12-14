@@ -10,6 +10,7 @@ datafusion-distributed = { workspace = true }
 futures = { workspace = true }
 http = "1"
 map-lambda-client = { git = "https://github.com/tomwhite/map-lambda", tag = "v0.4.0" }
+serde = { workspace = true }
 serde_json = { workspace = true }
 datafusion-distributed-lambda-worker = { path = "../worker" }
 tokio = { workspace = true, features = ["sync"] }

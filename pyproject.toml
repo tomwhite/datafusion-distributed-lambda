@@ -11,6 +11,10 @@ dependencies = [
     "map-lambda[deploy]==0.4.0",
 ]
 
+[project.optional-dependencies]
+# For `report --timeline`.
+diagnostics = ["map-lambda[diagnostics]==0.4.0"]
+
 [project.scripts]
 datafusion-distributed-lambda = "datafusion_distributed_lambda.cli:cli"
 

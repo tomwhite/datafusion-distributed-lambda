@@ -12,8 +12,8 @@ use datafusion::prelude::SessionContext;
 use datafusion_cli::object_storage::{AwsOptions, get_s3_object_store_builder};
 use datafusion_distributed_benchmarks::backend::BenchmarkBackend;
 use datafusion_distributed_benchmarks::{compare, run};
-use datafusion_distributed_lambda::MapLambdaExt;
 use datafusion_distributed_lambda::testing::InProcessExt;
+use datafusion_distributed_lambda::{MapLambdaExt, StageCalls};
 use map_lambda_client::LOCAL_ENDPOINT_URL;
 use std::fs;
 use std::path::Path;
@@ -79,6 +79,9 @@ struct MapLambdaBackend {
 
     #[structopt(skip)]
     plans: lambdas::Plans,
+
+    #[structopt(skip)]
+    calls: Arc<StageCalls>,
 }
 
 #[async_trait]
@@ -119,7 +122,7 @@ impl BenchmarkBackend for MapLambdaBackend {
                 .expect("an option"),
             false => builder,
         };
-        lambdas::record(builder, &self.plans)
+        lambdas::record(builder, &self.plans, &self.calls)
     }
 }
 
@@ -131,10 +134,11 @@ async fn main() -> Result<()> {
             if let Some(data) = &opt.backend.data {
                 mark(&dataset, data)?;
             }
-            let (memory_mb, plans) = (opt.backend.memory_mb, opt.backend.plans.clone());
+            let memory_mb = opt.backend.memory_mb;
+            let (plans, calls) = (opt.backend.plans.clone(), opt.backend.calls.clone());
             let since = SystemTime::now();
             opt.run.run(opt.backend).await?;
-            lambdas::write(&dataset, since, &plans, memory_mb).await
+            lambdas::write(&dataset, since, &plans, &calls, memory_mb).await
         }
         Options::Compare { states, dataset } => {
             compare::run(compare::parse_comparison_args(states, dataset)?)

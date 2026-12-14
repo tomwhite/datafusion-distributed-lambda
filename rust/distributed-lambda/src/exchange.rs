@@ -9,7 +9,9 @@
 //! query's plans and outputs are dropped when DFD closes its coordinator
 //! channels, as the query ends.
 
-use crate::{Backend, MapLambdaConfig, external, groups};
+use crate::{
+    Backend, MapLambdaConfig, Ran, StageCall, StageCalls, epoch_seconds, external, groups,
+};
 use async_trait::async_trait;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
@@ -165,6 +167,7 @@ impl Exchange {
         let Some(options) = cfg.options().extensions.get::<MapLambdaConfig>().cloned() else {
             return internal_err!("no map_lambda options");
         };
+        let calls = cfg.get_extension::<StageCalls>();
         let plans = self.plans(query, stage)?;
         if let Some(leaf) = self.combined_leaf(query, &plans[0])? {
             let leaves = self
@@ -179,14 +182,16 @@ impl Exchange {
                         number,
                     })
                 })
-                .collect::<Result<_>>()?;
+                .collect::<Result<Vec<_>>>()?;
             let combine = worker::encode_plan(cfg, Arc::clone(&plans[0]))?;
-            let states = self
+            let leaf_tasks = leaves.len();
+            let start = epoch_seconds();
+            let ran = self
                 .0
                 .backend
-                .map_combine(leaves, combine, plans.len(), options)
+                .map_combine(leaves, combine, plans.len(), options, calls.is_some())
                 .await?;
-            let leaf_tasks = self.plans(query, leaf)?.len();
+            let states = record(calls.as_deref(), stage, Some(leaf), leaf_tasks, start, ran);
             let mut leaf_metrics = vec![None; leaf_tasks];
             for state in &states {
                 for (task, metrics) in &state.leaves {
@@ -209,7 +214,10 @@ impl Exchange {
                 number: index,
             });
         }
-        let outputs = self.0.backend.map(tasks, options).await?;
+        let count = tasks.len();
+        let start = epoch_seconds();
+        let ran = self.0.backend.map(tasks, options, calls.is_some()).await?;
+        let outputs = record(calls.as_deref(), stage, None, count, start, ran);
         self.report(query, stage, task_metrics(&outputs)?)?;
         Ok(Arc::new(outputs))
     }
@@ -266,6 +274,30 @@ impl Exchange {
         }
         Ok(inputs)
     }
+}
+
+/// `ran`'s outputs, its records kept in `calls` if the session collects them.
+fn record(
+    calls: Option<&StageCalls>,
+    stage: usize,
+    leaf_stage: Option<usize>,
+    tasks: usize,
+    start: f64,
+    ran: Ran,
+) -> Vec<Output> {
+    if let Some(calls) = calls {
+        calls.push(StageCall {
+            stage,
+            leaf_stage,
+            tasks,
+            start,
+            end: epoch_seconds(),
+            invocations: ran.invocations,
+            dispatchers: ran.dispatchers,
+            requests: ran.requests,
+        });
+    }
+    ran.outputs
 }
 
 fn task_metrics(outputs: &[Output]) -> Result<Vec<Option<TaskMetrics>>> {
