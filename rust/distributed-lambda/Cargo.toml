@@ -16,5 +16,3 @@ tokio = { workspace = true, features = ["sync"] }
 url = { workspace = true }
 uuid = "1"
 
-[dev-dependencies]
-clap = { version = "4", features = ["derive"] }

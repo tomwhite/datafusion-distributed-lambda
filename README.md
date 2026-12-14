@@ -9,12 +9,56 @@ SQL is planned and run by
 > [!NOTE]
 > This project is not part of Apache DataFusion or DataFusion Distributed.
 
+## Quickstart
+
+This needs [uv](https://docs.astral.sh/uv/), AWS credentials, found as the
+`aws` CLI finds them, and an S3 bucket in the region to run in.
+
+Generate TPC-H's `lineitem` at scale factor 100 (600 million rows) in the
+bucket, with [tpchgen-lambda](https://github.com/tomwhite/tpchgen-lambda):
+
+```shell
+export UV_FIND_LINKS=https://github.com/tomwhite/tpchgen-lambda/releases/expanded_assets/v0.1.0.dev2
+uvx --python 3.12 tpchgen-lambda deploy --allow-bucket <bucket>
+uvx --python 3.12 tpchgen-lambda generate -s 100 -p 100 --row-group-bytes 64MB -T lineitem \
+  -o s3://<bucket>/tpch_parquet/scale_factor=100/
+```
+
+Deploy this project's Lambdas from the latest release, letting them read the
+bucket:
+
+```shell
+export UV_FIND_LINKS=https://github.com/tomwhite/datafusion-distributed-lambda/releases/expanded_assets/v0.1.0.dev1
+uvx --python 3.12 datafusion-distributed-lambda deploy --allow-bucket <bucket>
+```
+
+Then run TPC-H Q1 with `dfl`, on 128 Lambdas reading the data and 12
+combining their partial aggregates:
+
+```shell
+curl -sO https://raw.githubusercontent.com/tomwhite/datafusion-distributed-lambda/main/queries/q1.sql
+uvx --python 3.12 --from datafusion-distributed-lambda-cli dfl \
+  -c "CREATE EXTERNAL TABLE lineitem STORED AS PARQUET LOCATION 's3://<bucket>/tpch_parquet/scale_factor=100/lineitem/'" \
+  -c "SET distributed.max_tasks_per_stage = 128" \
+  -c "SET map_lambda.dispatchers = 12" \
+  -c "$(cat q1.sql)"
+```
+
+`dfl` is in a package of its own, `datafusion-distributed-lambda-cli`, a
+wheel with the binary built for macOS (arm64) and Linux (x86_64, arm64).
+
+The Lambdas cost nothing while they aren't running, apart from storing their
+logs. `uvx --python 3.12 datafusion-distributed-lambda delete` removes them,
+and `tpchgen-lambda delete` removes the Lambdas for the generator.
+
+## How it works
+
 DFD's hooks hand each stage to map-lambda, which runs its tasks as Lambda
 invocations, and the client runs the head over their outputs. An aggregate
-over one scan is reduced in a tree, map-lambda's dispatchers combining the
-leaf tasks' partial aggregates before they reach the client. A plan that
-can't run this way, such as one that shuffles rows, is refused when it's
-planned.
+over one scan, such as Q1, is reduced in a tree: map-lambda's dispatchers
+run a combine stage, each merging its leaf tasks' partial aggregates, so
+only the dispatchers' states reach the client. A plan that can't run this
+way, such as one that shuffles rows, is refused when it's planned.
 
 The plan for `top-lineitems`, a top-N rather than an aggregate, on DFD
 workers, and on AWS Lambda:
@@ -28,13 +72,17 @@ It runs on AWS, or locally with `cargo lambda watch` standing in for Lambda.
 From `rust/`:
 
 ```
-cargo build
-cargo test
+cargo build --workspace
+cargo test --workspace
 ```
 
 The tests run TPC-H queries in-process, reading the data DFD's own tests
 generate in a DFD checkout beside this one, or the directory in
-`TPCH_DATA`.
+`TPCH_DATA`, such as one made as CI makes it:
+
+```
+uvx tpchgen-cli@4.0.0 parquet -s 0.02 -p 18 -o <dir>
+```
 
 The map-lambda crates are pinned to its `v0.4.0` tag. DFD is the
 `dfd-lambda` branch of a fork: upstream's `main` with a public encoding of
@@ -89,39 +137,19 @@ query and shows them with what each Lambda recorded: its operators'
 metrics, and in each stage's header, each task's time in its Lambda
 (`lambda_time`) and whether it was a cold start.
 
-## The query example
+In CloudShell, a table of many files can fail with `Non-success status from
+HTTP credential provider: StatusCode(429)`: datafusion-cli fetches
+credentials for every S3 request, and CloudShell's credential endpoint
+throttles them. `dflbench` caches them, so isn't affected.
 
-For experiments, `examples/query.rs` runs one query file with the tables
-and settings as flags, times it, and can check it single-node. From
-`rust/`, with Parquet in a directory per table, such as the TPC-H data
-DFD's tests generate:
+## Deploying from source
 
-```
-cargo test -p datafusion-distributed-lambda
-cargo run -p datafusion-distributed-lambda --example query -- ../queries/q6.sql --data <dir> --tables lineitem --explain
-cargo run -p datafusion-distributed-lambda --example query -- ../queries/q6.sql --data <dir> --tables lineitem --graphviz q6.dot
-cargo run -p datafusion-distributed-lambda --example query -- ../queries/q6.sql --data <dir> --tables lineitem --in-process --check
-cargo run -p datafusion-distributed-lambda --example query -- ../queries/q6.sql --data <dir> --tables lineitem --local --tasks 16 --dispatchers 4 --check
-```
-
-`--tables` names the tables the query reads, each a directory under
-`--data`, which is a local directory or an `s3://` URL. `--explain` prints
-the plan as DFD runs it: for a combine, stage 1 is the workers, stage 2 the
-dispatchers, and the rest the client. `--graphviz` writes it as Graphviz
-DOT instead, for `dot -Tsvg`. `--in-process` runs the tasks in the client
-through the same encoding, reducing each dispatcher's share as the
-dispatcher would. `--local` sends the calls to `cargo lambda watch` started
-in `rust/`; without either, they go to the project deployed on AWS. There
-must be at least two dispatchers, since DFD folds a one-task stage into the
-head.
-
-## Deploying
-
-`rust/deploy.toml` is the map-lambda deploy spec. From `rust/`, with AWS
-credentials, Rust, Zig and cargo lambda:
+`datafusion_distributed_lambda/deploy.toml` is the map-lambda deploy spec.
+From a checkout, with AWS credentials, Rust, Zig and cargo lambda:
 
 ```
-uvx --python 3.12 --from 'map-lambda[deploy]==0.4.0' map-lambda-deploy --spec deploy.toml deploy --from-source --allow-bucket <bucket>
+uvx --python 3.12 --from 'map-lambda[deploy]==0.4.0' map-lambda-deploy \
+  --spec datafusion_distributed_lambda/deploy.toml deploy --from-source --allow-bucket <bucket>
 ```
 
 `--allow-bucket` lets the `stage` workers read the data's bucket. It takes

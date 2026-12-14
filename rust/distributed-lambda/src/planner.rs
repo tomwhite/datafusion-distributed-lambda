@@ -35,7 +35,8 @@ extensions_options! {
         /// DFD folds a one-task stage into the stage above it.
         pub dispatchers: usize, default = 2
         /// The project the lambdas were deployed as, which prefixes their
-        /// names on AWS. Must match the project in `rust/deploy.toml`.
+        /// names on AWS. Must match the project in
+        /// `datafusion_distributed_lambda/deploy.toml`.
         pub project: String, default = "datafusion-distributed-lambda".to_string()
         /// A `cargo lambda watch` to call, such as `http://localhost:9000`,
         /// rather than AWS.

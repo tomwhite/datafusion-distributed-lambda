@@ -1,0 +1,17 @@
+# `dfl` as a wheel, so `uvx` can run it without Rust. Its version is the
+# release's, as in the top-level pyproject.toml.
+[project]
+name = "datafusion-distributed-lambda-cli"
+version = "0.1.0.dev1"
+description = "dfl: datafusion-cli with DataFusion Distributed's stages run on AWS Lambda"
+authors = [
+    { name = "Tom White", email = "tom.e.white@gmail.com" }
+]
+requires-python = ">=3.12"
+
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[tool.maturin]
+bindings = "bin"

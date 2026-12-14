@@ -1,6 +1,8 @@
-# map-lambda's deploy spec for the lambdas in this workspace.
+# Named, not taken from the distribution, as a release builds the zips without
+# installing this package. Must match `map_lambda.project`'s default.
 project = "datafusion-distributed-lambda"
-workspace = "."
+workspace = "../rust"
+release_url = "https://github.com/tomwhite/datafusion-distributed-lambda/releases/download/v{version}"
 
 [combiners.partial-reduce]
 

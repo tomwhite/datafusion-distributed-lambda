@@ -2,3 +2,9 @@
 rust/target/
 notes/
 rust/bench/target/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+dist/
+# Written by a release build, for its wheel to carry.
+datafusion_distributed_lambda/*.sha256

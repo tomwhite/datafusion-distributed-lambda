@@ -1817,7 +1817,6 @@ name = "datafusion-distributed-lambda"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "clap",
  "datafusion",
  "datafusion-distributed",
  "datafusion-distributed-lambda-worker",
