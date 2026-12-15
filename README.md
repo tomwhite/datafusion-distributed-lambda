@@ -6,6 +6,10 @@ SQL is planned and run by
 (DFD), with its stages run on
 [map-lambda](https://github.com/tomwhite/map-lambda).
 
+**TPC-H Q1 over the `lineitem` table at scale factor 1000 (6 billion rows,
+240 GB of Parquet), run from cold on 930 Lambdas, takes ~4s and costs
+~$0.07** ([benchmarks](#benchmarks))
+
 > [!NOTE]
 > This project is not part of Apache DataFusion or DataFusion Distributed.
 
@@ -50,6 +54,14 @@ wheel with the binary built for macOS (arm64) and Linux (x86_64, arm64).
 The Lambdas cost nothing while they aren't running, apart from storing their
 logs. `uvx --python 3.12 datafusion-distributed-lambda delete` removes them,
 and `tpchgen-lambda delete` removes the Lambdas for the generator.
+
+## Benchmarks
+
+Each benchmark has a page explaining how it was run, and how to run it.
+
+| Benchmark | Data | Lambdas | Time | Cost | Checked against |
+|---|---|---|---|---|---|
+| [TPC-H Q1](docs/benchmarks/tpch-q1.md), cold | `lineitem`, scale factor 1000 | 930 | 4.2s | $0.072 | DataFusion (scale factor 0.02) |
 
 ## How it works
 
