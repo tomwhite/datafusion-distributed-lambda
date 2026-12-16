@@ -97,7 +97,7 @@ Then, in [CloudShell](https://console.aws.amazon.com/cloudshell/) in the
 bucket's region, download `dflbench` from the release and run Q1:
 
 ```shell
-curl -sL https://github.com/tomwhite/datafusion-distributed-lambda/releases/download/<version>/dflbench-linux-x86_64.tar.gz | tar xz
+curl -sL https://github.com/tomwhite/datafusion-distributed-lambda/releases/download/v0.1.0.dev1/dflbench-linux-x86_64.tar.gz | tar xz
 ./dflbench run --dataset ~/dfl-bench/tpch_parquet/scale_factor=1000 \
   --data s3://<bucket>/tpch_parquet/scale_factor=1000/ --tables lineitem \
   -q q1 -i 5 -c distributed.max_tasks_per_stage=900 --dispatchers 30 \
