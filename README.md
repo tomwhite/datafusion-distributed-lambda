@@ -97,10 +97,8 @@ uvx tpchgen-cli@4.0.0 parquet -s 0.02 -p 18 -o <dir>
 ```
 
 The map-lambda crates are pinned to its `v0.4.0` tag. DFD is the
-`dfd-lambda` branch of a fork: upstream's `main` with a public encoding of
-metrics sets, which `EXPLAIN ANALYZE` needs to carry each Lambda's metrics
-back, and the benchmark queries embedded in `dflbench`, so it runs away
-from where it was built.
+`dfd-lambda` branch of a fork: upstream's `main` with the benchmark queries
+embedded in `dflbench`, so it runs away from where it was built.
 
 ## As a library
 
