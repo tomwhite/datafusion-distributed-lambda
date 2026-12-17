@@ -158,22 +158,25 @@ async fn aggregate_under_a_join() -> Result<()> {
     Ok(())
 }
 
-/// q14 joins through a broadcast, which `Exchange` can't run.
+/// Every task of a join's stage is sent all of its build side, `part`,
+/// whether the stage's tasks run one join or share a union of them.
 #[tokio::test]
-async fn q14_is_refused() -> Result<()> {
-    let sql = std::fs::read_to_string("../../queries/q14.sql")?;
-    let refused = session()
-        .await?
-        .sql(&sql)
-        .await?
-        .collect()
-        .await
-        .unwrap_err();
-    assert!(
-        refused
-            .to_string()
-            .contains("NetworkBroadcastExec between stages")
-    );
+async fn broadcast_joins() -> Result<()> {
+    let ctx = session().await?;
+    for sql in [
+        "SELECT p_brand, sum(l_extendedprice) FROM lineitem JOIN part ON l_partkey = p_partkey
+         WHERE p_size = 15 GROUP BY p_brand ORDER BY p_brand",
+        "SELECT count(*) FROM (
+            SELECT l_orderkey FROM lineitem JOIN part ON l_partkey = p_partkey WHERE p_size = 15
+            UNION ALL SELECT l_orderkey FROM lineitem JOIN part ON l_partkey = p_partkey WHERE p_size = 16
+            UNION ALL SELECT l_orderkey FROM lineitem JOIN part ON l_partkey = p_partkey WHERE p_size = 17
+        ) t",
+    ] {
+        let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+        let plan = display_plan_ascii(plan.as_ref(), false);
+        assert!(plan.contains("NetworkBroadcastExec"), "{plan}");
+        check_sql(&ctx, sql).await?;
+    }
     Ok(())
 }
 

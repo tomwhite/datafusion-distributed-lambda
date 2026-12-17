@@ -20,10 +20,11 @@ use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
 use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 use datafusion_distributed::{
-    ChannelResolver, ChildrenIsolatorUnionExec, CoordinatorToWorkerMsg, ExecuteTaskRequest,
-    GetWorkerInfoRequest, GetWorkerInfoResponse, MaybeEncoded, NetworkBoundaryExt,
-    NetworkShuffleExec, RouteTaskEvent, RouteTaskEventResponse, RouteTaskHandler, SetPlanRequest,
-    Stage, TaskMetrics, WorkerChannel, WorkerToCoordinatorMsg,
+    BroadcastExec, ChannelResolver, ChildrenIsolatorUnionExec, CoordinatorToWorkerMsg,
+    ExecuteTaskRequest, GetWorkerInfoRequest, GetWorkerInfoResponse, MaybeEncoded,
+    NetworkBoundaryExt, NetworkBroadcastExec, NetworkShuffleExec, RouteTaskEvent,
+    RouteTaskEventResponse, RouteTaskHandler, SetPlanRequest, Stage, TaskMetrics, WorkerChannel,
+    WorkerToCoordinatorMsg,
 };
 use datafusion_distributed_lambda_worker::{self as worker, Output, Task};
 use futures::channel::mpsc::{UnboundedSender, unbounded};
@@ -64,12 +65,19 @@ struct StageRun {
 /// A network boundary's read of another stage.
 struct Read {
     stage: usize,
-    shuffle: bool,
+    kind: ReadKind,
     /// The boundary's partitions in each consumer task.
     partitions: usize,
     /// The reading task's index and count as the boundary sees them, which a
     /// union's child differs in, or `None` in a task not running it.
     consumer: Option<(usize, usize)>,
+}
+
+#[derive(PartialEq)]
+enum ReadKind {
+    Coalesce,
+    Shuffle,
+    Broadcast,
 }
 
 impl Exchange {
@@ -210,7 +218,7 @@ impl Exchange {
         let mut tasks = Vec::with_capacity(plans.len());
         for (index, plan) in plans.iter().enumerate() {
             let inputs = self.inputs(query, plan, index, plans.len(), &ctx).await?;
-            let plan = worker::encode_plan(cfg, Arc::clone(plan))?;
+            let plan = worker::encode_plan(cfg, one_copy(plan)?)?;
             tasks.push(Task {
                 plan,
                 inputs,
@@ -235,7 +243,8 @@ impl Exchange {
             .is_some_and(|a| *a.mode() == AggregateMode::PartialReduce);
         match (reduces, &reads(plan, 0, 1)?[..]) {
             (true, [read])
-                if !read.shuffle && reads(&self.plans(query, read.stage)?[0], 0, 1)?.is_empty() =>
+                if read.kind == ReadKind::Coalesce
+                    && reads(&self.plans(query, read.stage)?[0], 0, 1)?.is_empty() =>
             {
                 Ok(Some(read.stage))
             }
@@ -260,15 +269,19 @@ impl Exchange {
                 continue;
             };
             let producers = self.outputs(query, read.stage, Arc::clone(ctx)).await?;
-            let mut partitions: Vec<Vec<String>> = match read.shuffle {
+            let mut partitions: Vec<Vec<String>> = match read.kind {
                 // Consumer task `index` owns this run of each producer's
                 // hash partitions.
-                true => (index * read.partitions..(index + 1) * read.partitions)
+                ReadKind::Shuffle => (index * read.partitions..(index + 1) * read.partitions)
+                    .map(|p| producers.iter().map(|o| partition(o, p)).collect())
+                    .collect::<Result<_>>()?,
+                // Every consumer task the same, the copy `one_copy` made.
+                ReadKind::Broadcast => (0..read.partitions)
                     .map(|p| producers.iter().map(|o| partition(o, p)).collect())
                     .collect::<Result<_>>()?,
                 // And of a coalesce, every partition of its group of
                 // producers.
-                false => groups(producers.iter().collect(), tasks)
+                ReadKind::Coalesce => groups(producers.iter().collect(), tasks)
                     .swap_remove(index)
                     .into_iter()
                     .flat_map(|o| o.partitions.iter().map(|p| vec![p.clone()]))
@@ -308,6 +321,19 @@ fn record(
     ran.outputs
 }
 
+/// `plan` broadcasting one copy of its partitions, rather than one for each
+/// consumer task, as each is sent the same copy. The node is kept, so the
+/// task's metrics line up with its plan's nodes.
+fn one_copy(plan: &Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
+    match plan.downcast_ref::<BroadcastExec>() {
+        Some(broadcast) => Ok(Arc::new(BroadcastExec::new(
+            Arc::clone(broadcast.input()),
+            1,
+        ))),
+        None => Ok(Arc::clone(plan)),
+    }
+}
+
 fn task_metrics(outputs: &[Output]) -> Result<Vec<Option<TaskMetrics>>> {
     outputs
         .iter()
@@ -341,7 +367,13 @@ fn collect_reads(
         };
         reads.push(Read {
             stage: stage.num,
-            shuffle: node.is::<NetworkShuffleExec>(),
+            kind: if node.is::<NetworkShuffleExec>() {
+                ReadKind::Shuffle
+            } else if node.is::<NetworkBroadcastExec>() {
+                ReadKind::Broadcast
+            } else {
+                ReadKind::Coalesce
+            },
             partitions: node.output_partitioning().partition_count(),
             consumer,
         });
