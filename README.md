@@ -96,9 +96,10 @@ generate in a DFD checkout beside this one, or the directory in
 uvx tpchgen-cli@4.0.0 parquet -s 0.02 -p 18 -o <dir>
 ```
 
-The map-lambda crates are pinned to its `v0.4.0` tag. DFD is the
-`dfd-lambda` branch of a fork: upstream's `main` with the benchmark queries
-embedded in `dflbench`, so it runs away from where it was built.
+The map-lambda crates are pinned to its `v0.4.0` tag, and DFD to a commit
+of upstream's `main`. `dflbench` reads DFD's benchmark queries from beside
+its binary, where its release ships them, or else from the DFD checkout it
+was built from.
 
 ## As a library
 

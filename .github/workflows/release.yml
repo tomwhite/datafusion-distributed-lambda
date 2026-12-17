@@ -114,7 +114,12 @@ jobs:
           cargo lambda build --release --locked ${{ matrix.flag }} --bin dflbench
           mkdir dist
           cp target/lambda/dflbench/bootstrap dflbench
-          tar -czf dist/dflbench-linux-${{ matrix.arch }}.tar.gz dflbench
+          # dfbench reads its queries at run time, beside the binary.
+          dfd=$(cargo metadata --format-version 1 --locked \
+            | jq -r '.packages[] | select(.name == "datafusion-datasets") | .manifest_path' \
+            | xargs dirname)/../..
+          tar -czf dist/dflbench-linux-${{ matrix.arch }}.tar.gz dflbench \
+            -C "$dfd" testdata/tpch/queries testdata/tpcds/queries testdata/clickbench/queries
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dflbench-${{ matrix.arch }}

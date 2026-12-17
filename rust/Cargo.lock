@@ -1604,7 +1604,7 @@ dependencies = [
 [[package]]
 name = "datafusion-cost-model"
 version = "5.0.0"
-source = "git+https://github.com/tomwhite/datafusion-distributed?branch=dfd-lambda#8eacaf6009958604f0c8fecad6ce16c51549a5da"
+source = "git+https://github.com/datafusion-contrib/datafusion-distributed?rev=8089c6dc1fbc8437901f4535919d4e507cc2156e#8089c6dc1fbc8437901f4535919d4e507cc2156e"
 dependencies = [
  "datafusion",
  "itertools 0.14.0",
@@ -1781,7 +1781,7 @@ dependencies = [
 [[package]]
 name = "datafusion-distributed"
 version = "6.0.0"
-source = "git+https://github.com/tomwhite/datafusion-distributed?branch=dfd-lambda#8eacaf6009958604f0c8fecad6ce16c51549a5da"
+source = "git+https://github.com/datafusion-contrib/datafusion-distributed?rev=8089c6dc1fbc8437901f4535919d4e507cc2156e#8089c6dc1fbc8437901f4535919d4e507cc2156e"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -4118,7 +4118,7 @@ dependencies = [
  "quinn-udp",
  "rustc-hash",
  "rustls 0.23.46",
- "socket2 0.6.5",
+ "socket2 0.5.10",
  "thiserror",
  "tokio",
  "tracing",
@@ -4157,7 +4157,7 @@ dependencies = [
  "cfg_aliases",
  "libc",
  "once_cell",
- "socket2 0.6.5",
+ "socket2 0.5.10",
  "tracing",
  "windows-sys 0.61.2",
 ]

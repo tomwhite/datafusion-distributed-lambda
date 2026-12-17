@@ -1827,7 +1827,7 @@ dependencies = [
 [[package]]
 name = "datafusion-cost-model"
 version = "5.0.0"
-source = "git+https://github.com/tomwhite/datafusion-distributed?branch=dfd-lambda#8eacaf6009958604f0c8fecad6ce16c51549a5da"
+source = "git+https://github.com/datafusion-contrib/datafusion-distributed?rev=8089c6dc1fbc8437901f4535919d4e507cc2156e#8089c6dc1fbc8437901f4535919d4e507cc2156e"
 dependencies = [
  "datafusion",
  "itertools 0.14.0",
@@ -1836,7 +1836,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasets"
 version = "0.1.0"
-source = "git+https://github.com/tomwhite/datafusion-distributed?branch=dfd-lambda#8eacaf6009958604f0c8fecad6ce16c51549a5da"
+source = "git+https://github.com/datafusion-contrib/datafusion-distributed?rev=8089c6dc1fbc8437901f4535919d4e507cc2156e#8089c6dc1fbc8437901f4535919d4e507cc2156e"
 dependencies = [
  "arrow",
  "aws-config",
@@ -2028,7 +2028,7 @@ dependencies = [
 [[package]]
 name = "datafusion-distributed"
 version = "6.0.0"
-source = "git+https://github.com/tomwhite/datafusion-distributed?branch=dfd-lambda#8eacaf6009958604f0c8fecad6ce16c51549a5da"
+source = "git+https://github.com/datafusion-contrib/datafusion-distributed?rev=8089c6dc1fbc8437901f4535919d4e507cc2156e#8089c6dc1fbc8437901f4535919d4e507cc2156e"
 dependencies = [
  "arrow",
  "arrow-flight",
@@ -2072,7 +2072,7 @@ dependencies = [
 [[package]]
 name = "datafusion-distributed-benchmarks"
 version = "0.1.0"
-source = "git+https://github.com/tomwhite/datafusion-distributed?branch=dfd-lambda#8eacaf6009958604f0c8fecad6ce16c51549a5da"
+source = "git+https://github.com/datafusion-contrib/datafusion-distributed?rev=8089c6dc1fbc8437901f4535919d4e507cc2156e#8089c6dc1fbc8437901f4535919d4e507cc2156e"
 dependencies = [
  "arrow",
  "async-trait",
