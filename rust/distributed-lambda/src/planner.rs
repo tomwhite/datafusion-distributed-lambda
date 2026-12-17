@@ -10,6 +10,7 @@ use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::{Result, extensions_options, internal_err, not_impl_err, plan_err};
 use datafusion::config::{ConfigExtension, ConfigOptions};
 use datafusion::datasource::memory::{DataSourceExec, MemorySourceConfig};
+use datafusion::datasource::physical_plan::FileScanConfig;
 use datafusion::execution::SessionStateBuilder;
 use datafusion::execution::context::QueryPlanner;
 use datafusion::logical_expr::LogicalPlan;
@@ -22,11 +23,11 @@ use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::streaming::StreamingTableExec;
 use datafusion::prelude::SessionConfig;
 use datafusion_distributed::{
-    DistributedConfig, DistributedExt, DistributedLeafExec, NetworkBoundaryExt,
-    NetworkCoalesceExec, NetworkShuffleExec, SessionStateBuilderExt, WorkerResolver,
+    DesiredTaskCountEvent, DesiredTaskCountEventResponse, DistributedConfig, DistributedExt,
+    DistributedLeafExec, NetworkBoundaryExt, NetworkCoalesceExec, NetworkShuffleExec,
+    SessionStateBuilderExt,
 };
 use std::sync::Arc;
-use url::Url;
 
 extensions_options! {
     /// map-lambda's options, set as `map_lambda.*`.
@@ -114,14 +115,12 @@ pub(crate) fn with_planner(
     let mut builder = builder
         .with_physical_optimizer_rule(Arc::new(ReductionTree))
         .with_distributed_planner()
-        .with_distributed_worker_resolver(NoWorkers)
+        .with_distributed_desired_task_count_handler(file_scan_tasks)
         .with_distributed_channel_resolver(exchange.clone())
         .with_distributed_route_task_handler(exchange);
     let cfg = builder.config().get_or_insert_default();
     MapLambdaConfig::ensure_in_config(cfg);
     if let Some(d_cfg) = cfg.options_mut().extensions.get_mut::<DistributedConfig>() {
-        // DFD asks for no more tasks than the bytes scanned justify.
-        d_cfg.file_scan_config_bytes_per_partition = 1;
         // `Exchange` reads a shuffle's partitions as a direct shuffle lays
         // them out.
         d_cfg.two_step_shuffle_fanout_threshold = usize::MAX;
@@ -140,7 +139,6 @@ pub(crate) fn tasks(options: &ConfigOptions) -> Result<(usize, usize)> {
         return internal_err!("a session not set up with_map_lambda_planner");
     };
     if d_cfg.max_tasks_per_stage == 0 {
-        // With no workers to count, DFD would make every stage one task.
         return plan_err!("set distributed.max_tasks_per_stage: the leaf stage's tasks");
     }
     if map_lambda.dispatchers < 2 {
@@ -235,12 +233,17 @@ fn shuffles_partial_aggregate(shuffle: &Arc<dyn ExecutionPlan>) -> bool {
         .is_some_and(|a| *a.mode() == AggregateMode::Partial)
 }
 
-/// DFD insists on one, but [`Exchange`] routes every task without it.
-#[derive(Debug)]
-struct NoWorkers;
-
-impl WorkerResolver for NoWorkers {
-    fn get_urls(&self) -> Result<Vec<Url>> {
-        Ok(vec![])
-    }
+/// A file scan's stage at `max_tasks_per_stage`, however few bytes it reads,
+/// rather than the one task DFD would fold into the head.
+fn file_scan_tasks(ev: DesiredTaskCountEvent) -> Option<Result<DesiredTaskCountEventResponse>> {
+    let scan = ev.plan.downcast_ref::<DataSourceExec>()?;
+    scan.data_source().downcast_ref::<FileScanConfig>()?;
+    let d_cfg = ev
+        .session_config
+        .options()
+        .extensions
+        .get::<DistributedConfig>()?;
+    Some(Ok(DesiredTaskCountEventResponse::soft(
+        d_cfg.max_tasks_per_stage,
+    )))
 }
