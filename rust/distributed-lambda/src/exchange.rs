@@ -14,17 +14,16 @@ use crate::{
 };
 use async_trait::async_trait;
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::{Result, internal_datafusion_err, internal_err};
 use datafusion::execution::TaskContext;
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
 use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 use datafusion_distributed::{
-    ChannelResolver, CoordinatorToWorkerMsg, ExecuteTaskRequest, GetWorkerInfoRequest,
-    GetWorkerInfoResponse, MaybeEncoded, NetworkBoundaryExt, NetworkShuffleExec, RouteTaskEvent,
-    RouteTaskEventResponse, RouteTaskHandler, SetPlanRequest, Stage, TaskMetrics, WorkerChannel,
-    WorkerToCoordinatorMsg,
+    ChannelResolver, ChildrenIsolatorUnionExec, CoordinatorToWorkerMsg, ExecuteTaskRequest,
+    GetWorkerInfoRequest, GetWorkerInfoResponse, MaybeEncoded, NetworkBoundaryExt,
+    NetworkShuffleExec, RouteTaskEvent, RouteTaskEventResponse, RouteTaskHandler, SetPlanRequest,
+    Stage, TaskMetrics, WorkerChannel, WorkerToCoordinatorMsg,
 };
 use datafusion_distributed_lambda_worker::{self as worker, Output, Task};
 use futures::channel::mpsc::{UnboundedSender, unbounded};
@@ -68,6 +67,9 @@ struct Read {
     shuffle: bool,
     /// The boundary's partitions in each consumer task.
     partitions: usize,
+    /// The reading task's index and count as the boundary sees them, which a
+    /// union's child differs in, or `None` in a task not running it.
+    consumer: Option<(usize, usize)>,
 }
 
 impl Exchange {
@@ -231,9 +233,9 @@ impl Exchange {
         let reduces = plan
             .downcast_ref::<AggregateExec>()
             .is_some_and(|a| *a.mode() == AggregateMode::PartialReduce);
-        match (reduces, &reads(plan)?[..]) {
+        match (reduces, &reads(plan, 0, 1)?[..]) {
             (true, [read])
-                if !read.shuffle && reads(&self.plans(query, read.stage)?[0])?.is_empty() =>
+                if !read.shuffle && reads(&self.plans(query, read.stage)?[0], 0, 1)?.is_empty() =>
             {
                 Ok(Some(read.stage))
             }
@@ -252,7 +254,11 @@ impl Exchange {
         ctx: &Arc<TaskContext>,
     ) -> Result<Vec<Vec<Vec<String>>>> {
         let mut inputs = Vec::new();
-        for read in reads(plan)? {
+        for read in reads(plan, index, tasks)? {
+            let Some((index, tasks)) = read.consumer else {
+                inputs.push(vec![Vec::new(); read.partitions]);
+                continue;
+            };
             let producers = self.outputs(query, read.stage, Arc::clone(ctx)).await?;
             let mut partitions: Vec<Vec<String>> = match read.shuffle {
                 // Consumer task `index` owns this run of each producer's
@@ -316,13 +322,20 @@ fn partition(output: &Output, p: usize) -> Result<String> {
     }
 }
 
-/// What `plan` reads from other stages, in pre-order.
-fn reads(plan: &Arc<dyn ExecutionPlan>) -> Result<Vec<Read>> {
+/// What task `index` of `count` running `plan` reads from other stages, in
+/// pre-order.
+fn reads(plan: &Arc<dyn ExecutionPlan>, index: usize, count: usize) -> Result<Vec<Read>> {
     let mut reads = Vec::new();
-    plan.apply(|node| {
-        let Some(boundary) = node.as_network_boundary() else {
-            return Ok(TreeNodeRecursion::Continue);
-        };
+    collect_reads(plan, Some((index, count)), &mut reads)?;
+    Ok(reads)
+}
+
+fn collect_reads(
+    node: &Arc<dyn ExecutionPlan>,
+    consumer: Option<(usize, usize)>,
+    reads: &mut Vec<Read>,
+) -> Result<()> {
+    if let Some(boundary) = node.as_network_boundary() {
         let Stage::Remote(stage) = boundary.input_stage() else {
             return internal_err!("a local stage once routed");
         };
@@ -330,10 +343,24 @@ fn reads(plan: &Arc<dyn ExecutionPlan>) -> Result<Vec<Read>> {
             stage: stage.num,
             shuffle: node.is::<NetworkShuffleExec>(),
             partitions: node.output_partitioning().partition_count(),
+            consumer,
         });
-        Ok(TreeNodeRecursion::Continue)
-    })?;
-    Ok(reads)
+    }
+    let union = node.downcast_ref::<ChildrenIsolatorUnionExec>();
+    for (i, child) in node.children().into_iter().enumerate() {
+        let consumer = match union {
+            Some(union) => consumer.and_then(|(index, _)| {
+                union
+                    .children_in_task(index)
+                    .iter()
+                    .find(|(c, _)| *c == i)
+                    .map(|(_, d)| (d.task_index, d.task_count))
+            }),
+            None => consumer,
+        };
+        collect_reads(child, consumer, reads)?;
+    }
+    Ok(())
 }
 
 #[async_trait]
