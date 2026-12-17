@@ -24,8 +24,8 @@ use datafusion::physical_plan::streaming::StreamingTableExec;
 use datafusion::prelude::SessionConfig;
 use datafusion_distributed::{
     DesiredTaskCountEvent, DesiredTaskCountEventResponse, DistributedConfig, DistributedExt,
-    DistributedLeafExec, NetworkBoundaryExt, NetworkCoalesceExec, NetworkShuffleExec,
-    SessionStateBuilderExt,
+    DistributedLeafExec, NetworkBoundaryExt, NetworkBroadcastExec, NetworkCoalesceExec,
+    NetworkShuffleExec, SessionStateBuilderExt,
 };
 use std::sync::Arc;
 
@@ -196,7 +196,9 @@ impl QueryPlanner for MapLambdaQueryPlanner {
 /// rows.
 fn refuse_what_cant_run(plan: &Arc<dyn ExecutionPlan>) -> Result<()> {
     plan.apply(|node| {
-        let supported = node.is::<NetworkCoalesceExec>() || node.is::<NetworkShuffleExec>();
+        let supported = node.is::<NetworkCoalesceExec>()
+            || node.is::<NetworkShuffleExec>()
+            || node.is::<NetworkBroadcastExec>();
         if node.is_network_boundary() && !supported {
             return not_impl_err!("{} between stages", node.name());
         }
