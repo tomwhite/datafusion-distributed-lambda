@@ -66,11 +66,15 @@ fn collecting_statistics(collect: bool) -> SessionConfig {
 
 async fn check_in(ctx: &SessionContext, query: &str) -> Result<()> {
     let sql = std::fs::read_to_string(format!("../../queries/{query}.sql"))?;
-    let got = ctx.sql(&sql).await?.collect().await?;
+    check_sql(ctx, &sql).await
+}
+
+async fn check_sql(ctx: &SessionContext, sql: &str) -> Result<()> {
+    let got = ctx.sql(sql).await?.collect().await?;
 
     let single = SessionContext::new();
     datafusion_distributed_lambda::register_tables(&single, &data(), &tables()).await?;
-    let want = single.sql(&sql).await?.collect().await?;
+    let want = single.sql(sql).await?.collect().await?;
 
     assert_eq!(
         pretty_format_batches(&got)?.to_string(),
@@ -150,6 +154,21 @@ async fn q14_is_refused() -> Result<()> {
             .contains("NetworkBroadcastExec between stages")
     );
     Ok(())
+}
+
+/// Each task runs its own share of a union's children, which it finds from
+/// its place in the stage.
+#[tokio::test]
+async fn union_all() -> Result<()> {
+    let ctx = session().await?;
+    let sql = "SELECT count(*) FROM (
+        SELECT l_orderkey FROM lineitem WHERE l_linenumber = 1
+        UNION ALL SELECT l_orderkey FROM lineitem WHERE l_linenumber = 2
+        UNION ALL SELECT l_orderkey FROM lineitem WHERE l_linenumber = 3
+    ) t";
+    let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+    assert!(display_plan_ascii(plan.as_ref(), false).contains("DistributedUnionExec"));
+    check_sql(&ctx, sql).await
 }
 
 #[tokio::test]

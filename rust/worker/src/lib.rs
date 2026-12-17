@@ -13,12 +13,12 @@ use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{DataFusionError, Result, internal_err};
 use datafusion::datasource::memory::MemorySourceConfig;
-use datafusion::execution::SessionStateBuilder;
 use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
+use datafusion::execution::{SessionStateBuilder, TaskContext};
 use datafusion::physical_plan::metrics::MetricsSet;
 use datafusion::physical_plan::{ExecutionPlan, collect, collect_partitioned};
 use datafusion::prelude::{SessionConfig, SessionContext};
-use datafusion_distributed::{DistributedCodec, NetworkBoundaryExt};
+use datafusion_distributed::{DistributedCodec, DistributedTaskContext, NetworkBoundaryExt};
 use datafusion_proto::bytes::{
     physical_plan_from_bytes_with_extension_codec, physical_plan_to_bytes_with_extension_codec,
 };
@@ -81,12 +81,12 @@ pub struct Task {
     pub plan: String,
     /// For each network boundary in the plan, in pre-order: for each of its
     /// partitions, the base64 Arrow IPC streams that make it up.
-    #[serde(default)]
     pub inputs: Vec<Vec<Vec<String>>>,
     /// The task's number in its stage, given back in its [`Output`], so a
     /// dispatcher can say whose metrics it carries.
-    #[serde(default)]
     pub number: usize,
+    /// How many tasks its stage has.
+    pub count: usize,
 }
 
 /// A task's output, or a combining dispatcher's state.
@@ -175,8 +175,16 @@ pub async fn run_task(ctx: &SessionContext, task: &Task) -> Result<Output> {
     if inputs.next().is_some() {
         return internal_err!("more inputs than network boundaries");
     }
+    // Plan nodes such as a union's isolator pick their share by it.
+    let config = ctx
+        .copied_config()
+        .with_extension(Arc::new(DistributedTaskContext {
+            task_index: task.number,
+            task_count: task.count,
+        }));
+    let task_ctx = TaskContext::from(&ctx.state()).with_session_config(config);
     let schema = plan.schema();
-    let partitions = collect_partitioned(Arc::clone(&plan), ctx.task_ctx())
+    let partitions = collect_partitioned(Arc::clone(&plan), Arc::new(task_ctx))
         .await?
         .iter()
         .map(|batches| encode_batches(&schema, batches))

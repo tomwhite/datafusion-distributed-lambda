@@ -170,8 +170,9 @@ impl Exchange {
         let calls = cfg.get_extension::<StageCalls>();
         let plans = self.plans(query, stage)?;
         if let Some(leaf) = self.combined_leaf(query, &plans[0])? {
-            let leaves = self
-                .plans(query, leaf)?
+            let leaf_plans = self.plans(query, leaf)?;
+            let leaf_tasks = leaf_plans.len();
+            let leaves = leaf_plans
                 .into_iter()
                 .enumerate()
                 .map(|(number, plan)| {
@@ -180,11 +181,11 @@ impl Exchange {
                         plan,
                         inputs: vec![],
                         number,
+                        count: leaf_tasks,
                     })
                 })
                 .collect::<Result<Vec<_>>>()?;
             let combine = worker::encode_plan(cfg, Arc::clone(&plans[0]))?;
-            let leaf_tasks = leaves.len();
             let start = epoch_seconds();
             let ran = self
                 .0
@@ -212,6 +213,7 @@ impl Exchange {
                 plan,
                 inputs,
                 number: index,
+                count: plans.len(),
             });
         }
         let count = tasks.len();
