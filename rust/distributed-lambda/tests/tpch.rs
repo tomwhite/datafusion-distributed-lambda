@@ -192,6 +192,29 @@ async fn union_all() -> Result<()> {
     check_sql(&ctx, sql).await
 }
 
+/// A union whose children each read a stage of their own: a task reads all
+/// of its child's stage, and nothing of the others'.
+#[tokio::test]
+async fn union_all_of_stages() -> Result<()> {
+    let ctx = session().await?;
+    let top = |n| {
+        format!(
+            "(SELECT l_orderkey, l_extendedprice FROM lineitem WHERE l_linenumber = {n}
+              ORDER BY l_extendedprice DESC, l_orderkey LIMIT 3)"
+        )
+    };
+    let sql = format!(
+        "SELECT * FROM ({} UNION ALL {} UNION ALL {}) t ORDER BY l_extendedprice DESC, l_orderkey",
+        top(1),
+        top(2),
+        top(3)
+    );
+    let plan = ctx.sql(&sql).await?.create_physical_plan().await?;
+    let plan = display_plan_ascii(plan.as_ref(), false);
+    assert!(plan.contains("DistributedUnionExec"), "{plan}");
+    check_sql(&ctx, &sql).await
+}
+
 #[tokio::test]
 async fn dispatchers_can_be_set_in_sql() -> Result<()> {
     let sql = std::fs::read_to_string("../../queries/q6.sql")?;
