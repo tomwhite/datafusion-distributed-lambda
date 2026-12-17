@@ -19,7 +19,7 @@ aws-credential-types = "1"
 datafusion = "56"
 datafusion-cli = { version = "56", default-features = false }
 datafusion-distributed = { version = "6.0.0", default-features = false }
-datafusion-distributed-benchmarks = { git = "https://github.com/tomwhite/datafusion-distributed", branch = "dfd-lambda" }
+datafusion-distributed-benchmarks = { git = "https://github.com/datafusion-contrib/datafusion-distributed", rev = "8089c6dc1fbc8437901f4535919d4e507cc2156e" }
 datafusion-distributed-lambda = { path = "../distributed-lambda" }
 futures = "0.3"
 map-lambda-client = { git = "https://github.com/tomwhite/map-lambda", tag = "v0.4.0" }
@@ -36,4 +36,4 @@ url = "2"
 openssl = { version = "0.10", features = ["vendored"] }
 
 [patch.crates-io]
-datafusion-distributed = { git = "https://github.com/tomwhite/datafusion-distributed", branch = "dfd-lambda" }
+datafusion-distributed = { git = "https://github.com/datafusion-contrib/datafusion-distributed", rev = "8089c6dc1fbc8437901f4535919d4e507cc2156e" }
