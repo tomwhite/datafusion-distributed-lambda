@@ -53,6 +53,11 @@ impl PhysicalOptimizerRule for ReductionTree {
         let (leaf_tasks, mid_tasks) = planner::tasks(options)?;
         let tree = plan.transform_down(|node| match rewrite(&node, leaf_tasks, mid_tasks)? {
             Some(tree) => Ok(Transformed::new(tree, true, TreeNodeRecursion::Jump)),
+            // A join's inputs must stay co-partitioned, which an input made
+            // a tree, of one partition, wouldn't be.
+            None if node.children().len() > 1 => {
+                Ok(Transformed::new(node, false, TreeNodeRecursion::Jump))
+            }
             None => Ok(Transformed::no(node)),
         })?;
         Ok(tree.data)

@@ -4,7 +4,7 @@
 //! Reads the data DFD's own TPC-H tests generate, or `TPCH_DATA`.
 
 use datafusion::arrow::util::pretty::pretty_format_batches;
-use datafusion::common::Result;
+use datafusion::common::{DataFusionError, Result};
 use datafusion::execution::SessionStateBuilder;
 use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion_distributed::{DistributedExt, display_plan_ascii};
@@ -134,6 +134,27 @@ async fn shuffled_join_is_refused() -> Result<()> {
         .await
         .unwrap_err();
     assert!(refused.to_string().contains("a shuffle of rows"));
+    Ok(())
+}
+
+/// q17's aggregate of one scan is left to DFD, not made a reduction tree,
+/// as it's under a partitioned join, whose inputs must stay co-partitioned.
+/// Without the files' statistics, DFD partitions the join rather than
+/// broadcasting it.
+#[tokio::test]
+async fn aggregate_under_a_join() -> Result<()> {
+    let sql = std::fs::read_to_string("../../queries/q17.sql")?;
+    let refused = session_with(collecting_statistics(false))
+        .await?
+        .sql(&sql)
+        .await?
+        .collect()
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(refused, DataFusionError::NotImplemented(_)),
+        "{refused}"
+    );
     Ok(())
 }
 
