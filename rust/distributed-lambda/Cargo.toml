@@ -17,3 +17,6 @@ tokio = { workspace = true, features = ["sync"] }
 url = { workspace = true }
 uuid = "1"
 
+[dev-dependencies]
+datafusion-datasets = { git = "https://github.com/datafusion-contrib/datafusion-distributed", rev = "8089c6dc1fbc8437901f4535919d4e507cc2156e" }
+datafusion-distributed = { workspace = true, features = ["integration"] }
