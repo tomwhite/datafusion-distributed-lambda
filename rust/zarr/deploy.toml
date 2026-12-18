@@ -1,0 +1,22 @@
+# map-lambda's deploy spec for zarr-datafusion's deployment.
+project = "datafusion-distributed-lambda-zarr"
+workspace = "."
+
+[dispatcher]
+package = "datafusion-distributed-lambda-zarr"
+
+[combiners.partial-reduce]
+package = "datafusion-distributed-lambda-zarr"
+
+[functions.stage]
+package = "datafusion-distributed-lambda-zarr"
+memory = 3538
+timeout = 900
+
+[[functions.stage.bucket_access]]
+action = ["s3:GetObject"]
+resource = "arn:aws:s3:::{bucket}/*"
+
+[[functions.stage.bucket_access]]
+action = ["s3:ListBucket"]
+resource = "arn:aws:s3:::{bucket}"

@@ -1,0 +1,29 @@
+# A deployment for zarr-datafusion: the Lambdas built with its codec and
+# functions. Its own workspace, so its binaries' names don't clash with the
+# default deployment's.
+[workspace]
+
+[package]
+name = "datafusion-distributed-lambda-zarr"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+datafusion = "56"
+datafusion-distributed-lambda-worker = { path = "../worker" }
+lambda_runtime = "1.0.1"
+map-lambda-dispatcher = { git = "https://github.com/tomwhite/map-lambda", tag = "v0.4.0" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+zarr-datafusion = { path = "../../../zarr-datafusion", features = ["distributed", "icechunk"] }
+
+[dev-dependencies]
+clap = { version = "4", features = ["derive"] }
+datafusion-distributed = { version = "6.0.0", default-features = false, features = ["parquet", "sql"] }
+datafusion-distributed-lambda = { path = "../distributed-lambda" }
+map-lambda-client = { git = "https://github.com/tomwhite/map-lambda", tag = "v0.4.0" }
+
+[profile.release]
+strip = true
+
+[patch.crates-io]
+datafusion-distributed = { git = "https://github.com/datafusion-contrib/datafusion-distributed", rev = "8089c6dc1fbc8437901f4535919d4e507cc2156e" }

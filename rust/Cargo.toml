@@ -3,6 +3,8 @@ resolver = "2"
 members = ["distributed-lambda", "distributed-lambda-cli", "dispatcher", "dispatcher-partial-reduce", "stage", "worker"]
 # What `cargo lambda watch` serves.
 default-members = ["dispatcher", "dispatcher-partial-reduce", "stage"]
+# A deployment of its own, with zarr-datafusion.
+exclude = ["zarr"]
 
 [workspace.dependencies]
 arrow = { version = "60", features = ["ipc"] }

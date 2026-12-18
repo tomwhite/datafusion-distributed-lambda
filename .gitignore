@@ -2,6 +2,7 @@
 rust/target/
 notes/
 rust/bench/target/
+rust/zarr/target/
 __pycache__/
 .pytest_cache/
 .ruff_cache/

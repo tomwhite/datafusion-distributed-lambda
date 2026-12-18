@@ -76,3 +76,29 @@ jobs:
           workspaces: rust/bench
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
+
+  zarr:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: rust/zarr
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # zarr-datafusion's DataFusion 56 upgrade isn't merged yet
+      # (stratoscale-io/zarr-datafusion#39), so it's a sibling checkout.
+      - run: |
+          git clone https://github.com/tomwhite/zarr-datafusion ../zarr-datafusion
+          git -C ../zarr-datafusion checkout c56e3a66e85815ae88188ae2f6c60e2b4158b083
+        working-directory: .
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust/zarr
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
