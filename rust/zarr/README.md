@@ -1,7 +1,7 @@
 # zarr-datafusion's deployment
 
 The Lambdas built with `ZarrWorkerSession`: zarr-datafusion's codec, to
-decode its operators, and its functions. Its own workspace and project, so
+decode its operators, and its functions, with Icechunk support. Its own workspace and project, so
 it deploys beside the default deployment.
 
 ```

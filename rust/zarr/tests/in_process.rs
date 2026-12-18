@@ -17,15 +17,16 @@ use zarr_datafusion::optimizer::CardinalityRule;
 use zarr_datafusion::udfs::register_metric_udfs;
 
 const SYNTHETIC_V3: &str = "../../../zarr-datafusion/data/synthetic_v3.zarr";
+const SYNTHETIC_ICECHUNK: &str = "../../../zarr-datafusion/data/synthetic.icechunk";
 
 fn with_zarr(builder: SessionStateBuilder) -> SessionStateBuilder {
     configure_distributed_builder(builder.with_default_features())
         .with_table_factory("ZARR".to_string(), Arc::new(ZarrTableFactory))
 }
 
-async fn register(ctx: &SessionContext) -> Result<()> {
+async fn register(ctx: &SessionContext, store: &str) -> Result<()> {
     register_metric_udfs(ctx);
-    let path = std::fs::canonicalize(SYNTHETIC_V3)?;
+    let path = std::fs::canonicalize(store)?;
     let sql = format!(
         "CREATE EXTERNAL TABLE data STORED AS ZARR LOCATION '{}'",
         path.display()
@@ -34,8 +35,7 @@ async fn register(ctx: &SessionContext) -> Result<()> {
     Ok(())
 }
 
-
-async fn distributed(rule: bool) -> Result<SessionContext> {
+async fn distributed(store: &str, rule: bool) -> Result<SessionContext> {
     let mut builder = with_zarr(SessionStateBuilder::new());
     if rule {
         builder = builder.with_physical_optimizer_rule(Arc::new(CardinalityRule::new()));
@@ -46,18 +46,18 @@ async fn distributed(rule: bool) -> Result<SessionContext> {
         .with_map_lambda_dispatchers(2)?
         .build();
     let ctx = SessionContext::from(state);
-    register(&ctx).await?;
+    register(&ctx, store).await?;
     Ok(ctx)
 }
 
-async fn check_with(sql: &str, rule: bool) -> Result<()> {
-    let ctx = distributed(rule).await?;
+async fn check_with(store: &str, sql: &str, rule: bool) -> Result<()> {
+    let ctx = distributed(store, rule).await?;
     let plan = ctx.sql(sql).await?.create_physical_plan().await?;
     println!("{sql}\n{}", display_plan_ascii(plan.as_ref(), false));
     let got = ctx.sql(sql).await?.collect().await?;
 
     let single = SessionContext::from(with_zarr(SessionStateBuilder::new()).build());
-    register(&single).await?;
+    register(&single, store).await?;
     let want = single.sql(sql).await?.collect().await?;
 
     let (got, want) = (pretty_format_batches(&got)?, pretty_format_batches(&want)?);
@@ -67,7 +67,7 @@ async fn check_with(sql: &str, rule: bool) -> Result<()> {
 }
 
 async fn check(sql: &str) -> Result<()> {
-    check_with(sql, false).await
+    check_with(SYNTHETIC_V3, sql, false).await
 }
 
 #[tokio::test]
@@ -98,6 +98,16 @@ async fn top_rows() -> Result<()> {
 }
 
 #[tokio::test]
+async fn icechunk_group_by_coordinate() -> Result<()> {
+    check_with(
+        SYNTHETIC_ICECHUNK,
+        "SELECT time, avg(temperature) AS t, count(*) AS n FROM data GROUP BY time ORDER BY time",
+        false,
+    )
+    .await
+}
+
+#[tokio::test]
 async fn metric_udaf() -> Result<()> {
     check("SELECT round(rmse(temperature, humidity), 6) AS e FROM data").await
 }
@@ -108,6 +118,7 @@ async fn metric_udaf() -> Result<()> {
 #[tokio::test]
 async fn cardinality_rule_global_aggregate_is_refused() -> Result<()> {
     let refused = check_with(
+        SYNTHETIC_V3,
         "SELECT round(avg(temperature), 6) AS t, count(*) AS n FROM data",
         true,
     )
@@ -123,6 +134,7 @@ async fn cardinality_rule_global_aggregate_is_refused() -> Result<()> {
 #[tokio::test]
 async fn cardinality_rule_group_by_cant_be_encoded() -> Result<()> {
     let failed = check_with(
+        SYNTHETIC_V3,
         "SELECT time, round(avg(temperature), 6) AS t FROM data GROUP BY time ORDER BY time",
         true,
     )

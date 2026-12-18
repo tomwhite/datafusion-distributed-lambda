@@ -175,8 +175,10 @@ with its codec (`ZarrWorkerSession`), in a workspace of their own, and
 deployed beside the default deployment as their own project,
 `datafusion-distributed-lambda-zarr`. Deploy it from `rust/zarr/` as
 above, with that directory's `deploy.toml`, and set `map_lambda.project`
-to that project in the client. It needs zarr-datafusion's `datafusion-56`
-branch checked out beside this one; see
+to that project in the client. It reads Icechunk repositories too, such as
+Earthmover's ERA5, anonymously; deploy it in the data's region, us-east-1
+for ERA5. It needs zarr-datafusion's `datafusion-56` branch checked out
+beside this one; see
 [rust/zarr/README.md](rust/zarr/README.md) for its tests and example.
 
 ## AI usage

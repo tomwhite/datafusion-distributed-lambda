@@ -14,7 +14,7 @@ datafusion-distributed-lambda-worker = { path = "../worker" }
 lambda_runtime = "1.0.1"
 map-lambda-dispatcher = { git = "https://github.com/tomwhite/map-lambda", tag = "v0.4.0" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
-zarr-datafusion = { path = "../../../zarr-datafusion", features = ["distributed"] }
+zarr-datafusion = { path = "../../../zarr-datafusion", features = ["distributed", "icechunk"] }
 
 [dev-dependencies]
 clap = { version = "4", features = ["derive"] }
