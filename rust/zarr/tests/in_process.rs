@@ -16,8 +16,9 @@ use zarr_datafusion::distributed::configure_distributed_builder;
 use zarr_datafusion::optimizer::CardinalityRule;
 use zarr_datafusion::udfs::register_metric_udfs;
 
-const SYNTHETIC_V3: &str = "../../../zarr-datafusion/data/synthetic_v3.zarr";
-const SYNTHETIC_ICECHUNK: &str = "../../../zarr-datafusion/data/synthetic.icechunk";
+// Copied from zarr-datafusion's `data/`.
+const SYNTHETIC_V3: &str = "tests/data/synthetic_v3.zarr";
+const SYNTHETIC_ICECHUNK: &str = "tests/data/synthetic.icechunk";
 
 fn with_zarr(builder: SessionStateBuilder) -> SessionStateBuilder {
     configure_distributed_builder(builder.with_default_features())
