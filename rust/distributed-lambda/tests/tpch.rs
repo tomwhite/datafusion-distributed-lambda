@@ -111,6 +111,27 @@ async fn status_limit() -> Result<()> {
     check("status-limit").await
 }
 
+/// DataFusion runs a distinct count per group as two aggregates, of which
+/// only the lower is made a reduction tree. The upper one has a partition per
+/// `target_partitions`, and without an `ORDER BY` nothing in the query merges
+/// them, yet the client must return the rows of all of them.
+#[tokio::test]
+async fn distinct_count_per_group() -> Result<()> {
+    let sql = "SELECT l_shipmode, count(DISTINCT l_suppkey) FROM lineitem GROUP BY l_shipmode";
+    let ctx = session_with(SessionConfig::new().with_target_partitions(8)).await?;
+    let single = SessionContext::new();
+    datafusion_distributed_lambda::register_tables(&single, &data(), &tables()).await?;
+    let mut rows = Vec::new();
+    for ctx in [&ctx, &single] {
+        let table = pretty_format_batches(&ctx.sql(sql).await?.collect().await?)?.to_string();
+        let mut lines: Vec<_> = table.lines().map(String::from).collect();
+        lines.sort();
+        rows.push(lines);
+    }
+    assert_eq!(rows[0], rows[1]);
+    Ok(())
+}
+
 /// Each query's stages run afresh, though they share stage numbers.
 #[tokio::test]
 async fn queries_in_one_session() -> Result<()> {

@@ -12,7 +12,9 @@
 //!
 //! A plan holding network boundaries when it reaches DFD's planner is not
 //! distributed any further, so this rule decides every stage of the plan:
-//! N is DFD's `max_tasks_per_stage`, and M map-lambda's dispatchers.
+//! N is DFD's `max_tasks_per_stage`, and M map-lambda's dispatchers. For the
+//! same reason, it merges the plan's output into one partition, which is all
+//! the client reads, as DFD's planner does for the plans it distributes.
 
 use crate::planner;
 use datafusion::common::Result;
@@ -26,7 +28,7 @@ use datafusion::physical_plan::expressions::Column;
 use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
-use datafusion::physical_plan::{ExecutionPlan, Partitioning};
+use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties, Partitioning};
 use datafusion_distributed::NetworkCoalesceExec;
 use std::sync::Arc;
 
@@ -60,6 +62,11 @@ impl PhysicalOptimizerRule for ReductionTree {
             }
             None => Ok(Transformed::no(node)),
         })?;
+        // The operators above a tree may have more partitions than it does,
+        // such as the upper of the two aggregates of a `count(DISTINCT ...)`.
+        if tree.transformed && tree.data.output_partitioning().partition_count() > 1 {
+            return Ok(Arc::new(CoalescePartitionsExec::new(tree.data)));
+        }
         Ok(tree.data)
     }
 }
