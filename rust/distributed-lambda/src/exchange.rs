@@ -8,35 +8,52 @@
 //! tasks' metrics go back on its coordinator channel, as a worker's would. A
 //! query's plans and outputs are dropped when DFD closes its coordinator
 //! channels, as the query ends.
+//!
+//! A stage's outputs pass through here to the stage that reads them, but for
+//! the larger ones of a shuffle, or of a broadcast, whose every reader is sent
+//! all of its rows. Those go by an object store, as [`worker::shuffle`]
+//! describes, and are deleted once they've been read, or once their query has
+//! failed.
 
 use crate::{
     Backend, MapLambdaConfig, Ran, StageCall, StageCalls, epoch_seconds, external, groups,
 };
 use async_trait::async_trait;
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion::common::{Result, internal_datafusion_err, internal_err};
+use datafusion::common::{DataFusionError, Result, internal_datafusion_err, internal_err};
 use datafusion::execution::TaskContext;
+use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
 use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
-use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
+use datafusion::physical_plan::repartition::RepartitionExec;
+use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties, Partitioning};
 use datafusion_distributed::{
     BroadcastExec, ChannelResolver, ChildrenIsolatorUnionExec, CoordinatorToWorkerMsg,
-    ExecuteTaskRequest, GetWorkerInfoRequest, GetWorkerInfoResponse, MaybeEncoded,
-    NetworkBoundaryExt, NetworkBroadcastExec, NetworkShuffleExec, RouteTaskEvent,
+    DistributedConfig, ExecuteTaskRequest, GetWorkerInfoRequest, GetWorkerInfoResponse,
+    MaybeEncoded, NetworkBoundaryExt, NetworkBroadcastExec, NetworkShuffleExec, RouteTaskEvent,
     RouteTaskEventResponse, RouteTaskHandler, SetPlanRequest, Stage, TaskMetrics, WorkerChannel,
     WorkerToCoordinatorMsg,
 };
-use datafusion_distributed_lambda_worker::{self as worker, Output, Task};
+use datafusion_distributed_lambda_worker::shuffle::{
+    self, ShuffleRead, ShuffleSource, ShuffleWrite, Shuffled,
+};
+use datafusion_distributed_lambda_worker::{self as worker, Input, Output, Task};
 use futures::channel::mpsc::{UnboundedSender, unbounded};
-use futures::future::BoxFuture;
+use futures::future::{BoxFuture, Shared, join_all};
 use futures::stream::{self, BoxStream};
-use futures::{FutureExt, StreamExt};
+use futures::{FutureExt, StreamExt, TryStreamExt};
 use http::HeaderMap;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
-use tokio::sync::OnceCell;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+use tokio::sync::{OnceCell, Semaphore};
+use tokio::time::timeout;
 use url::Url;
 use uuid::Uuid;
+
+/// How long a query that has returned its rows, or failed, waits for its
+/// shuffles' objects to be deleted.
+const DELETION_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Every task routed to a URL of its own, and no worker behind any of them.
 #[derive(Clone)]
@@ -45,13 +62,24 @@ pub(crate) struct Exchange(Arc<Inner>);
 struct Inner {
     backend: Arc<dyn Backend>,
     queries: Mutex<HashMap<Uuid, Query>>,
+    /// Shared by every read of a shuffle that the client makes itself, for a
+    /// plan's head.
+    reads: Arc<Semaphore>,
 }
 
 #[derive(Default)]
 struct Query {
     stages: HashMap<usize, Arc<StageRun>>,
     open_channels: usize,
+    /// Of its shuffles' objects, begun and perhaps finished.
+    deletions: Vec<Deletion>,
+    /// The first error of any of its stages, or of the head reading one.
+    failure: Option<Arc<DataFusionError>>,
 }
+
+/// A stage's objects being deleted, in a task of its own. Shared, as every
+/// reader of a stage that fails waits for it.
+type Deletion = Shared<BoxFuture<'static, ()>>;
 
 #[derive(Default)]
 struct StageRun {
@@ -60,6 +88,10 @@ struct StageRun {
     reports: Mutex<Vec<Option<UnboundedSender<TaskMetrics>>>>,
     /// Run once, however many tasks read it.
     outputs: OnceCell<Arc<Vec<Output>>>,
+    /// The objects holding its shuffled rows, until they're deleted.
+    objects: Mutex<Vec<String>>,
+    /// Where to find them.
+    runtime: OnceLock<Arc<RuntimeEnv>>,
 }
 
 /// A network boundary's read of another stage.
@@ -85,6 +117,7 @@ impl Exchange {
         Self(Arc::new(Inner {
             backend,
             queries: Mutex::default(),
+            reads: shuffle::reads(),
         }))
     }
 
@@ -121,13 +154,67 @@ impl Exchange {
         Ok(())
     }
 
-    fn close_channel(&self, query: Uuid) {
+    /// Closes one of `query`'s coordinator channels. The last also deletes
+    /// any objects its shuffles have left, and waits for all its deletions.
+    async fn close_channel(&self, query: Uuid) {
+        let ended = {
+            let mut queries = self.0.queries.lock().unwrap();
+            let Some(q) = queries.get_mut(&query) else {
+                return;
+            };
+            q.open_channels -= 1;
+            if q.open_channels > 0 {
+                return;
+            }
+            queries.remove(&query)
+        };
+        if let Some(mut ended) = ended {
+            wait_for(ended.delete_objects(), query).await;
+        }
+    }
+
+    /// Deletes the objects of `query`, which has failed with `error`, before
+    /// the client is given the error, as it may exit once it is. Returns the
+    /// query's first error: deleting the objects can cause others, in what's
+    /// still reading them.
+    async fn fail(&self, query: Uuid, error: DataFusionError) -> DataFusionError {
+        let error = self.failed(query, error);
+        let deletions = {
+            let mut queries = self.0.queries.lock().unwrap();
+            queries.get_mut(&query).map(|q| q.delete_objects())
+        };
+        wait_for(deletions.unwrap_or_default(), query).await;
+        error
+    }
+
+    /// Records that `query` failed with `error`, unless it already had, and
+    /// returns its first error.
+    fn failed(&self, query: Uuid, error: DataFusionError) -> DataFusionError {
+        let mut queries = self.0.queries.lock().unwrap();
+        match queries.get_mut(&query) {
+            Some(q) => {
+                let first = q.failure.get_or_insert_with(|| Arc::new(error));
+                DataFusionError::Shared(Arc::clone(first))
+            }
+            None => error,
+        }
+    }
+
+    /// The error `query` has failed with, if it has.
+    fn check(&self, query: Uuid) -> Result<()> {
+        let queries = self.0.queries.lock().unwrap();
+        match queries.get(&query).and_then(|q| q.failure.as_ref()) {
+            Some(failure) => Err(DataFusionError::Shared(Arc::clone(failure))),
+            None => Ok(()),
+        }
+    }
+
+    /// Starts deleting the objects of `query`'s `stage`, all of them read.
+    fn delete_objects(&self, query: Uuid, stage: usize) {
         let mut queries = self.0.queries.lock().unwrap();
         if let Some(q) = queries.get_mut(&query) {
-            q.open_channels -= 1;
-            if q.open_channels == 0 {
-                queries.remove(&query);
-            }
+            let deletion = q.stages.get(&stage).and_then(|run| run.delete_objects());
+            q.deletions.extend(deletion);
         }
     }
 
@@ -161,7 +248,13 @@ impl Exchange {
         let this = self.clone();
         async move {
             let run = this.stage(query, stage)?;
-            let outputs = run.outputs.get_or_try_init(|| this.run(query, stage, ctx));
+            let outputs = run.outputs.get_or_try_init(|| async {
+                // Another reader of the stage may have waited while it
+                // failed, and mustn't run it again.
+                this.check(query)?;
+                let ran = this.run(query, stage, ctx).await;
+                ran.map_err(|e| this.failed(query, e))
+            });
             Ok(Arc::clone(outputs.await?))
         }
         .boxed()
@@ -192,6 +285,7 @@ impl Exchange {
                         inputs: vec![],
                         number,
                         count: leaf_tasks,
+                        shuffle: None,
                     })
                 })
                 .collect::<Result<Vec<_>>>()?;
@@ -215,6 +309,7 @@ impl Exchange {
             self.report(query, stage, task_metrics(&states)?)?;
             return Ok(Arc::new(states));
         }
+        let copies = copies(&plans[0]);
         let mut tasks = Vec::with_capacity(plans.len());
         for (index, plan) in plans.iter().enumerate() {
             let inputs = self.inputs(query, plan, index, plans.len(), &ctx).await?;
@@ -224,12 +319,29 @@ impl Exchange {
                 inputs,
                 number: index,
                 count: plans.len(),
+                shuffle: match copies {
+                    Some(copies) => Some(shuffle_write(&ctx, query, stage, plans.len() * copies)?),
+                    None => None,
+                },
             });
         }
         let count = tasks.len();
         let start = epoch_seconds();
         let ran = self.0.backend.map(tasks, options, calls.is_some()).await?;
         let outputs = record(calls.as_deref(), stage, None, count, start, ran);
+        let run = self.stage(query, stage)?;
+        let _ = run.runtime.set(ctx.runtime_env());
+        if let Some(location) = shuffle_location(&ctx, query, stage)? {
+            *run.objects.lock().unwrap() = outputs
+                .iter()
+                .filter_map(|o| o.shuffled.as_ref()?.object(&location))
+                .collect();
+        }
+        // Nothing else reads the stages this one did. Any it leaves, as when
+        // a query fails, are deleted as the query ends.
+        for read in reads(&plans[0], 0, plans.len())? {
+            self.delete_objects(query, read.stage);
+        }
         self.report(query, stage, task_metrics(&outputs)?)?;
         Ok(Arc::new(outputs))
     }
@@ -261,39 +373,141 @@ impl Exchange {
         index: usize,
         tasks: usize,
         ctx: &Arc<TaskContext>,
-    ) -> Result<Vec<Vec<Vec<String>>>> {
+    ) -> Result<Vec<Input>> {
         let mut inputs = Vec::new();
         for read in reads(plan, index, tasks)? {
             let Some((index, tasks)) = read.consumer else {
-                inputs.push(vec![Vec::new(); read.partitions]);
+                inputs.push(Input::Partitions(vec![Vec::new(); read.partitions]));
                 continue;
             };
             let producers = self.outputs(query, read.stage, Arc::clone(ctx)).await?;
-            let mut partitions: Vec<Vec<String>> = match read.kind {
-                // Consumer task `index` owns this run of each producer's
-                // hash partitions.
-                ReadKind::Shuffle => (index * read.partitions..(index + 1) * read.partitions)
-                    .map(|p| producers.iter().map(|o| partition(o, p)).collect())
-                    .collect::<Result<_>>()?,
-                // Every consumer task the same, the copy `one_copy` made.
-                ReadKind::Broadcast => (0..read.partitions)
-                    .map(|p| producers.iter().map(|o| partition(o, p)).collect())
-                    .collect::<Result<_>>()?,
-                // And of a coalesce, every partition of its group of
-                // producers.
-                ReadKind::Coalesce => groups(producers.iter().collect(), tasks)
-                    .swap_remove(index)
-                    .into_iter()
-                    .flat_map(|o| o.partitions.iter().map(|p| vec![p.clone()]))
-                    .collect(),
+            // The partitions of each producer that consumer task `index`
+            // reads, as DFD numbers them.
+            let run = index * read.partitions..(index + 1) * read.partitions;
+            let slice = match read.kind {
+                ReadKind::Shuffle => Some(run.clone()),
+                // DFD numbers a copy for each consumer task, but all read the
+                // one that `one_copy` made.
+                ReadKind::Broadcast => Some(0..read.partitions),
+                ReadKind::Coalesce => None,
             };
+            if let Some(slice) = slice {
+                inputs.push(Input::Shuffle(ShuffleRead {
+                    location: shuffle_location(ctx, query, read.stage)?,
+                    first: run.start,
+                    producers: producers
+                        .iter()
+                        .map(|o| shuffled(o)?.slice(slice.clone()))
+                        .collect::<Result<_>>()?,
+                }));
+                continue;
+            }
+            // Of a coalesce, every partition of its group of producers.
+            let mut partitions: Vec<Vec<String>> = groups(producers.iter().collect(), tasks)
+                .swap_remove(index)
+                .into_iter()
+                .flat_map(|o| o.partitions.iter().map(|p| vec![p.clone()]))
+                .collect();
             if partitions.len() > read.partitions {
                 return internal_err!("{} partitions for {}", partitions.len(), read.partitions);
             }
             partitions.resize(read.partitions, Vec::new());
-            inputs.push(partitions);
+            inputs.push(Input::Partitions(partitions));
         }
         Ok(inputs)
+    }
+}
+
+impl Query {
+    /// Starts deleting all its stages' objects, and returns the deletions to
+    /// wait for, with those begun before.
+    fn delete_objects(&mut self) -> Vec<Deletion> {
+        let begun = self.stages.values().filter_map(|run| run.delete_objects());
+        self.deletions.extend(begun);
+        self.deletions.clone()
+    }
+}
+
+async fn wait_for(deletions: Vec<Deletion>, query: Uuid) {
+    if timeout(DELETION_TIMEOUT, join_all(deletions))
+        .await
+        .is_err()
+    {
+        log::warn!("still deleting query {query}'s shuffles after {DELETION_TIMEOUT:?}");
+    }
+}
+
+impl StageRun {
+    /// Starts deleting its objects, if it has any. It can't know of some,
+    /// such as those of a task that failed, or of the attempt not used of a
+    /// task that ran twice, which a lifecycle rule on the bucket is to
+    /// delete.
+    fn delete_objects(&self) -> Option<Deletion> {
+        let objects = std::mem::take(&mut *self.objects.lock().unwrap());
+        if objects.is_empty() {
+            return None;
+        }
+        let runtime = Arc::clone(self.runtime.get()?);
+        let deletion = tokio::spawn(async move {
+            let count = objects.len();
+            if let Err(e) = shuffle::delete(&runtime, objects).await {
+                log::warn!("couldn't delete all of a shuffle's {count} objects: {e}");
+            }
+        });
+        Some(deletion.map(|_| ()).boxed().shared())
+    }
+}
+
+/// How many times each row of the tasks running `plan` is read: once if they
+/// split their rows by hash, for a shuffle, or by every consumer task if they
+/// broadcast them. `None` if they do neither.
+fn copies(plan: &Arc<dyn ExecutionPlan>) -> Option<usize> {
+    if let Some(broadcast) = plan.downcast_ref::<BroadcastExec>() {
+        return Some(broadcast.consumer_task_count());
+    }
+    plan.downcast_ref::<RepartitionExec>()
+        .is_some_and(|r| matches!(r.partitioning(), Partitioning::Hash(..)))
+        .then_some(1)
+}
+
+/// How each of a stage's tasks is to pass its rows on, with one of `shares`
+/// of what may pass through the client.
+fn shuffle_write(
+    ctx: &TaskContext,
+    query: Uuid,
+    stage: usize,
+    shares: usize,
+) -> Result<ShuffleWrite> {
+    let extensions = &ctx.session_config().options().extensions;
+    let (Some(d_cfg), Some(options)) = (
+        extensions.get::<DistributedConfig>(),
+        extensions.get::<MapLambdaConfig>(),
+    ) else {
+        return internal_err!("a session not set up with_map_lambda_planner");
+    };
+    Ok(ShuffleWrite {
+        location: shuffle_location(ctx, query, stage)?,
+        inline_bytes: options.shuffle_inline_bytes / shares,
+        compression: d_cfg.compression.clone(),
+    })
+}
+
+/// The URL `stage`'s tasks write their objects under, if they may write any.
+fn shuffle_location(ctx: &TaskContext, query: Uuid, stage: usize) -> Result<Option<String>> {
+    let extensions = &ctx.session_config().options().extensions;
+    let Some(options) = extensions.get::<MapLambdaConfig>() else {
+        return internal_err!("no map_lambda options");
+    };
+    Ok(options.shuffle_location.as_ref().map(|location| {
+        let location = location.trim_end_matches('/');
+        format!("{location}/{query}/stage-{stage}")
+    }))
+}
+
+fn shuffled(output: &Output) -> Result<&Shuffled> {
+    match &output.shuffled {
+        Some(shuffled) => Ok(shuffled),
+        None => internal_err!("a shuffle of a task that didn't write one"),
     }
 }
 
@@ -339,13 +553,6 @@ fn task_metrics(outputs: &[Output]) -> Result<Vec<Option<TaskMetrics>>> {
         .iter()
         .map(|output| output.metrics.to_task_metrics().map(Some))
         .collect()
-}
-
-fn partition(output: &Output, p: usize) -> Result<String> {
-    match output.partitions.get(p) {
-        Some(partition) => Ok(partition.clone()),
-        None => internal_err!("no partition {p}"),
-    }
 }
 
 /// What task `index` of `count` running `plan` reads from other stages, in
@@ -437,12 +644,17 @@ impl WorkerChannel for Exchange {
             reports[key.task_number] = Some(tx);
         }
         let this = self.clone();
-        tokio::spawn(async move {
+        let closed = tokio::spawn(async move {
             from_coordinator.for_each(|_| async {}).await;
-            this.close_channel(key.query_id);
+            this.close_channel(key.query_id).await;
         });
+        // A query's result ends only once its tasks' streams have. So this
+        // one ends after its channel is closed, and a client that exits when
+        // it has its result has deleted its shuffles' objects.
+        let closed = stream::once(closed).filter_map(|_| async { None });
         Ok(rx
             .map(|metrics| Ok(WorkerToCoordinatorMsg::TaskMetrics(metrics)))
+            .chain(closed)
             .boxed())
     }
 
@@ -454,13 +666,37 @@ impl WorkerChannel for Exchange {
         task_ctx: &Arc<TaskContext>,
     ) -> Result<Vec<BoxStream<'static, Result<RecordBatch>>>> {
         let key = request.task_key;
-        let outputs = self
-            .outputs(key.query_id, key.stage_id, Arc::clone(task_ctx))
-            .await?;
+        let query = key.query_id;
+        let outputs = self.outputs(query, key.stage_id, Arc::clone(task_ctx));
+        let outputs = match outputs.await {
+            Ok(outputs) => outputs,
+            Err(e) => return Err(self.fail(query, e).await),
+        };
         let Some(output) = outputs.get(key.task_number) else {
             return internal_err!("no output from task {}", key.task_number);
         };
-        (request.target_partition_start..request.target_partition_end)
+        let partitions = request.target_partition_start..request.target_partition_end;
+        if let Some(shuffled) = &output.shuffled {
+            let producer = &self.plans(query, key.stage_id)?[key.task_number];
+            let streams = shuffled.slice(partitions)?.streams(&ShuffleSource {
+                location: shuffle_location(task_ctx, query, key.stage_id)?.as_deref(),
+                schema: &producer.schema(),
+                runtime: &task_ctx.runtime_env(),
+                reads: &self.0.reads,
+            });
+            return Ok(streams
+                .into_iter()
+                .map(|rows| {
+                    let this = self.clone();
+                    rows.or_else(move |e| {
+                        let this = this.clone();
+                        async move { Err(this.fail(query, e).await) }
+                    })
+                    .boxed()
+                })
+                .collect());
+        }
+        partitions
             .map(|p| {
                 // A combine task with no leaves to reduce has no state.
                 let batches = match output.partitions.get(p) {

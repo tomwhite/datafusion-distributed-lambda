@@ -69,8 +69,10 @@ DFD's hooks hand each stage to map-lambda, which runs its tasks as Lambda
 invocations, and the client runs the head over their outputs. An aggregate
 over one scan, such as Q1, is reduced in a tree: map-lambda's dispatchers
 run a combine stage, each merging its leaf tasks' partial aggregates, so
-only the dispatchers' states reach the client. A plan that can't run this
-way, such as one that shuffles rows, is refused when it's planned.
+only the dispatchers' states reach the client. A join of two large tables
+passes rows between stages through S3, if it's given [somewhere to write
+them](#shuffles). A plan that can't run in these ways is refused when it's
+planned.
 
 The plan for `top-lineitems`, a top-N rather than an aggregate, on DFD
 workers, and on AWS Lambda:
@@ -78,6 +80,62 @@ workers, and on AWS Lambda:
 ![top-lineitems' plan on DFD workers, and on AWS Lambda](docs/architecture.svg)
 
 It runs on AWS, or locally with `cargo lambda watch` standing in for Lambda.
+
+## Shuffles
+
+To join two large tables, or to aggregate a join, rows with the same key have
+to meet in the same task. DFD does this with a shuffle: each task of one
+stage, a producer, splits its rows by a hash of their key, and each task of
+the next, a consumer, reads its share from every producer. On DFD's workers
+the shares are streamed between them. A Lambda can't be connected to by
+another, so here they're passed through S3, in a location to set first:
+
+```sql
+SET map_lambda.shuffle_location = 's3://<bucket>/dfl-shuffle/';
+```
+
+Without it, a query that shuffles rows is refused. The Lambdas may write only
+under `dfl-shuffle/`, in the buckets given to `--allow-bucket`.
+
+Each producer writes one object holding every consumer's share, and each
+consumer reads its own with a range request, so a shuffle makes one PUT per
+producer, and at most one GET per producer and consumer. A producer with few
+rows sends them through the client instead, as a stage's other outputs are.
+Few means at most its share of `map_lambda.shuffle_inline_bytes` (1 MiB by
+default), which the producers split equally, so when one of them has most of
+the rows, even a small shuffle may use S3. The objects are compressed as
+`distributed.compression` says.
+
+Each consumer's share is itself split into partitions, as many as
+`datafusion.execution.target_partitions`, which it works on in parallel. By
+default that's the number of CPUs of the machine the client runs on, though a
+`stage` Lambda has two. Each partition of each producer adds a little to what's
+written, about 1.6 KB for 16 columns, so for a shuffle between hundreds of tasks,
+set it to 2.
+
+The client deletes a shuffle's objects once they've been read, with the
+credentials the session has for their bucket. In `dfl` it has those once a
+table in the bucket has been created, and until then a query that shuffles is
+refused.
+
+Some objects can be left behind, even by a query that succeeds. If a request
+to a Lambda is lost, map-lambda runs its task again, and the client only hears
+of the objects written by the run whose answer it gets. The same goes for a
+task that fails, or a client that's stopped. So add a [lifecycle
+rule](https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-lifecycle-mgmt.html)
+to the bucket that expires objects under `dfl-shuffle/` after a day.
+
+A small enough table is instead broadcast, a copy sent to every task of the
+join, which needs no shuffle. DFD finds which are small from the files'
+statistics, so leave `datafusion.execution.collect_statistics` on for joins.
+
+A broadcast table's rows are written to `map_lambda.shuffle_location` too. As
+for a shuffle, a producer with few rows sends them through the client instead,
+but here each row counts once for every task it's sent to. So a small table
+may use S3 if one producer has all of it. Without a location all the rows
+pass through the client, and a table that's too large fails with `Response
+payload size exceeded maximum allowed payload size`, as Lambda's responses are
+limited to 6 MB.
 
 ## Building
 
@@ -163,7 +221,8 @@ uvx --python 3.12 --from 'map-lambda[deploy]==0.4.0' map-lambda-deploy \
   --spec datafusion_distributed_lambda/deploy.toml deploy --from-source --allow-bucket <bucket>
 ```
 
-`--allow-bucket` lets the `stage` workers read the data's bucket. It takes
+`--allow-bucket` lets the `stage` workers read the data's bucket, and write
+[shuffles](#shuffles) under `dfl-shuffle/` in it. It takes
 the bucket's name, not its `s3://` URL.
 
 ## AI usage

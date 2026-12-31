@@ -104,6 +104,7 @@ impl Reducer {
         );
         Ok(Some(Output {
             partitions: vec![batches],
+            shuffled: None,
             task: 0,
             metrics: Metrics::new(&nodes, &task)?,
             leaves: self.leaves,

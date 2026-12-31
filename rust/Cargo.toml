@@ -5,17 +5,21 @@ members = ["distributed-lambda", "distributed-lambda-cli", "dispatcher", "dispat
 default-members = ["dispatcher", "dispatcher-partial-reduce", "stage"]
 
 [workspace.dependencies]
-arrow = { version = "60", features = ["ipc"] }
+arrow = { version = "60", features = ["ipc", "ipc_compression"] }
+arrow-select = "60"
 base64 = "0.22"
+bytes = "1"
 datafusion = "56"
 datafusion-proto = "56"
 datafusion-distributed = { version = "6.0.0", default-features = false, features = ["parquet", "sql"] }
 futures = "0.3"
+http = "1"
 object_store = { version = "0.14", features = ["aws"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 url = "2"
+uuid = { version = "1", features = ["v4"] }
 
 [profile.release]
 strip = true
