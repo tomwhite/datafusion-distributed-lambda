@@ -10,7 +10,11 @@ use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion_distributed::{DistributedExt, display_plan_ascii};
 use datafusion_distributed_lambda::testing::InProcessExt;
 use datafusion_distributed_lambda::{MapLambdaExt, StageCalls};
+use object_store::local::LocalFileSystem;
+use object_store::throttle::{ThrottleConfig, ThrottledStore};
+use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 use url::Url;
 
 const DFD_TPCH: &str = "../../../datafusion-distributed/testdata/tpch_parquet/scale_factor=0.02/max_file_size=400000/dictionary=pages/sorted=false";
@@ -121,10 +125,79 @@ async fn queries_in_one_session() -> Result<()> {
     Ok(())
 }
 
-/// q4 joins with both sides shuffled, sending their rows through the
+/// Sets up `ctx` to write every shuffle in `dir`, to a store slow to delete
+/// from.
+async fn shuffle_to(ctx: &SessionContext, dir: &Path) -> Result<()> {
+    let location = Url::from_directory_path(dir).unwrap();
+    let slow = ThrottleConfig {
+        wait_delete_per_call: Duration::from_millis(100),
+        ..ThrottleConfig::default()
+    };
+    let store = ThrottledStore::new(LocalFileSystem::new(), slow);
+    ctx.register_object_store(&location, Arc::new(store));
+    ctx.sql(&format!("SET map_lambda.shuffle_location = '{location}'"))
+        .await?;
+    ctx.sql("SET map_lambda.shuffle_inline_bytes = 0").await?;
+    Ok(())
+}
+
+/// q4 joins with both sides shuffled. With somewhere to write their rows, it
+/// runs, and leaves none of them behind when it returns, however slowly
+/// they're deleted.
+#[tokio::test]
+async fn shuffled_join() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let ctx = session().await?;
+    shuffle_to(&ctx, dir.path()).await?;
+    let sql = std::fs::read_to_string("../../queries/q4.sql")?;
+    let plan = ctx.sql(&sql).await?.create_physical_plan().await?;
+    let plan = display_plan_ascii(plan.as_ref(), false);
+    assert!(plan.contains("NetworkShuffleExec"), "{plan}");
+    check_sql(&ctx, &sql).await?;
+
+    // The query's directory shows that rows were written.
+    assert!(dir.path().read_dir()?.next().is_some());
+    assert_eq!(files(dir.path())?, 0);
+    Ok(())
+}
+
+/// A query that fails after its shuffles are written returns its own error,
+/// and leaves no rows behind when it does.
+#[tokio::test]
+async fn a_failed_query_deletes_its_shuffles() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let ctx = session_with(collecting_statistics(false)).await?;
+    shuffle_to(&ctx, dir.path()).await?;
+    // Only the join's own stage can add the two sides' columns.
+    let failed = ctx
+        .sql(
+            "SELECT sum(CAST(concat(l_comment, o_comment) AS INT))
+             FROM lineitem JOIN orders ON l_orderkey = o_orderkey",
+        )
+        .await?
+        .collect()
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(failed.contains("Cannot cast string"), "{failed}");
+    assert!(dir.path().read_dir()?.next().is_some());
+    assert_eq!(files(dir.path())?, 0);
+    Ok(())
+}
+
+fn files(dir: &Path) -> Result<usize> {
+    let mut count = 0;
+    for entry in dir.read_dir()? {
+        let path = entry?.path();
+        count += if path.is_dir() { files(&path)? } else { 1 };
+    }
+    Ok(count)
+}
+
+/// Without `map_lambda.shuffle_location`, q4's rows would go through the
 /// client.
 #[tokio::test]
-async fn shuffled_join_is_refused() -> Result<()> {
+async fn shuffled_join_with_nowhere_to_write_is_refused() -> Result<()> {
     let sql = std::fs::read_to_string("../../queries/q4.sql")?;
     let refused = session()
         .await?
@@ -134,6 +207,42 @@ async fn shuffled_join_is_refused() -> Result<()> {
         .await
         .unwrap_err();
     assert!(refused.to_string().contains("a shuffle of rows"));
+    Ok(())
+}
+
+/// Every task would write to the same object in the first, no task could
+/// write to the second, and the client couldn't delete what's written to the
+/// third.
+#[tokio::test]
+async fn unusable_shuffle_locations_are_refused() -> Result<()> {
+    let sql = std::fs::read_to_string("../../queries/q4.sql")?;
+    for location in [
+        "file:///tmp/run#1/",
+        "file:///tmp//run/",
+        "s3://unregistered/",
+    ] {
+        let ctx = session().await?;
+        ctx.sql(&format!("SET map_lambda.shuffle_location = '{location}'"))
+            .await?;
+        let refused = ctx.sql(&sql).await?.create_physical_plan().await;
+        let refused = refused.unwrap_err().to_string();
+        assert!(refused.contains(location), "{refused}");
+    }
+    Ok(())
+}
+
+/// Its partitions would be read as a direct shuffle's.
+#[tokio::test]
+async fn a_two_step_shuffle_is_refused() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let ctx = session().await?;
+    shuffle_to(&ctx, dir.path()).await?;
+    ctx.sql("SET distributed.two_step_shuffle_fanout_threshold = 1")
+        .await?;
+    let sql = std::fs::read_to_string("../../queries/q4.sql")?;
+    let refused = ctx.sql(&sql).await?.create_physical_plan().await;
+    let refused = refused.unwrap_err().to_string();
+    assert!(refused.contains("a two-step shuffle"), "{refused}");
     Ok(())
 }
 
