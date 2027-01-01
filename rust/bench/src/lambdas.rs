@@ -32,6 +32,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const GB_SECOND_USD: f64 = 0.0000133334;
 const REQUEST_USD: f64 = 0.20 / 1_000_000.0;
 const S3_GET_USD: f64 = 0.0004 / 1000.0;
+const S3_PUT_USD: f64 = 0.005 / 1000.0;
 const S3_LIST_USD: f64 = 0.005 / 1000.0;
 
 /// A failed iteration's metrics may never all arrive.
@@ -160,7 +161,12 @@ struct Lambdas {
     /// The workers' S3 requests: `None` from a deployment that doesn't count
     /// them.
     s3_gets: Option<usize>,
+    s3_puts: Option<usize>,
     s3_lists: Option<usize>,
+    /// The bytes the workers wrote to shuffles and broadcasts, if any did.
+    shuffle_bytes_written: Option<usize>,
+    /// And read from them, which is more for a broadcast.
+    shuffle_bytes_read: Option<usize>,
 }
 
 /// One stage call, seen from the client and from its dispatchers and
@@ -337,6 +343,12 @@ fn print(id: &str, i: usize, s: &IterationLambdas) {
         if let Some(gets) = l.s3_gets {
             line += &format!(", {gets} S3 GETs");
         }
+        if let Some(puts) = l.s3_puts.filter(|puts| *puts > 0) {
+            line += &format!(", {puts} S3 PUTs");
+        }
+        if let Some(bytes) = l.shuffle_bytes_written {
+            line += &format!(", {:.1} MB shuffled", bytes as f64 / 1e6);
+        }
         line += &format!(", ~${cost:.4}");
     }
     if let Some(digest) = &s.result_digest {
@@ -491,7 +503,10 @@ struct TaskMetrics {
     lambda_ms: HashMap<usize, Vec<f64>>,
     cold_starts: usize,
     s3_gets: Option<usize>,
+    s3_puts: Option<usize>,
     s3_lists: Option<usize>,
+    shuffle_bytes_written: Option<usize>,
+    shuffle_bytes_read: Option<usize>,
 }
 
 impl TaskMetrics {
@@ -502,7 +517,10 @@ impl TaskMetrics {
             cold_starts: self.cold_starts,
             lambda_seconds: all.sum::<f64>() / 1000.0,
             s3_gets: self.s3_gets,
+            s3_puts: self.s3_puts,
             s3_lists: self.s3_lists,
+            shuffle_bytes_written: self.shuffle_bytes_written,
+            shuffle_bytes_read: self.shuffle_bytes_read,
         }
     }
 }
@@ -518,7 +536,10 @@ async fn task_metrics(plan: Arc<dyn ExecutionPlan>) -> Option<TaskMetrics> {
         lambda_ms: HashMap::new(),
         cold_starts: 0,
         s3_gets: None,
+        s3_puts: None,
         s3_lists: None,
+        shuffle_bytes_written: None,
+        shuffle_bytes_read: None,
     };
     plan.apply(|node| {
         if let Some(boundary) = node.as_network_boundary()
@@ -537,7 +558,10 @@ async fn task_metrics(plan: Arc<dyn ExecutionPlan>) -> Option<TaskMetrics> {
                                 continue;
                             }
                             "s3_gets" => &mut tasks.s3_gets,
+                            "s3_puts" => &mut tasks.s3_puts,
                             "s3_lists" => &mut tasks.s3_lists,
+                            "shuffle_bytes_written" => &mut tasks.shuffle_bytes_written,
+                            "shuffle_bytes_read" => &mut tasks.shuffle_bytes_read,
                             _ => continue,
                         };
                         *total = Some(total.unwrap_or(0) + count.value());
@@ -563,5 +587,6 @@ fn cost_usd(lambdas: &Lambdas, memory_mb: u64) -> f64 {
     gb_seconds * GB_SECOND_USD
         + lambdas.invocations as f64 * REQUEST_USD
         + lambdas.s3_gets.unwrap_or(0) as f64 * S3_GET_USD
+        + lambdas.s3_puts.unwrap_or(0) as f64 * S3_PUT_USD
         + lambdas.s3_lists.unwrap_or(0) as f64 * S3_LIST_USD
 }

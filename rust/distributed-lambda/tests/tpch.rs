@@ -4,13 +4,22 @@
 //! Reads the data DFD's own TPC-H tests generate, or `TPCH_DATA`.
 
 use datafusion::arrow::util::pretty::pretty_format_batches;
+use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::{DataFusionError, Result};
 use datafusion::execution::SessionStateBuilder;
+use datafusion::physical_plan::collect;
 use datafusion::prelude::{SessionConfig, SessionContext};
-use datafusion_distributed::{DistributedExt, display_plan_ascii};
+use datafusion_distributed::{
+    DistributedExt, DistributedMetricsFormat, NetworkBoundaryExt, Stage, display_plan_ascii,
+    rewrite_distributed_plan_with_metrics,
+};
 use datafusion_distributed_lambda::testing::InProcessExt;
 use datafusion_distributed_lambda::{MapLambdaExt, StageCalls};
+use object_store::local::LocalFileSystem;
+use object_store::throttle::{ThrottleConfig, ThrottledStore};
+use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 use url::Url;
 
 const DFD_TPCH: &str = "../../../datafusion-distributed/testdata/tpch_parquet/scale_factor=0.02/max_file_size=400000/dictionary=pages/sorted=false";
@@ -121,10 +130,79 @@ async fn queries_in_one_session() -> Result<()> {
     Ok(())
 }
 
-/// q4 joins with both sides shuffled, sending their rows through the
+/// Sets up `ctx` to write every shuffle in `dir`, to a store slow to delete
+/// from.
+async fn shuffle_to(ctx: &SessionContext, dir: &Path) -> Result<()> {
+    let location = Url::from_directory_path(dir).unwrap();
+    let slow = ThrottleConfig {
+        wait_delete_per_call: Duration::from_millis(100),
+        ..ThrottleConfig::default()
+    };
+    let store = ThrottledStore::new(LocalFileSystem::new(), slow);
+    ctx.register_object_store(&location, Arc::new(store));
+    ctx.sql(&format!("SET map_lambda.shuffle_location = '{location}'"))
+        .await?;
+    ctx.sql("SET map_lambda.shuffle_inline_bytes = 0").await?;
+    Ok(())
+}
+
+/// q4 joins with both sides shuffled. With somewhere to write their rows, it
+/// runs, and leaves none of them behind when it returns, however slowly
+/// they're deleted.
+#[tokio::test]
+async fn shuffled_join() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let ctx = session().await?;
+    shuffle_to(&ctx, dir.path()).await?;
+    let sql = std::fs::read_to_string("../../queries/q4.sql")?;
+    let plan = ctx.sql(&sql).await?.create_physical_plan().await?;
+    let plan = display_plan_ascii(plan.as_ref(), false);
+    assert!(plan.contains("NetworkShuffleExec"), "{plan}");
+    check_sql(&ctx, &sql).await?;
+
+    // The query's directory shows that rows were written.
+    assert!(dir.path().read_dir()?.next().is_some());
+    assert_eq!(files(dir.path())?, 0);
+    Ok(())
+}
+
+/// A query that fails after its shuffles are written returns its own error,
+/// and leaves no rows behind when it does.
+#[tokio::test]
+async fn a_failed_query_deletes_its_shuffles() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let ctx = session_with(collecting_statistics(false)).await?;
+    shuffle_to(&ctx, dir.path()).await?;
+    // Only the join's own stage can add the two sides' columns.
+    let failed = ctx
+        .sql(
+            "SELECT sum(CAST(concat(l_comment, o_comment) AS INT))
+             FROM lineitem JOIN orders ON l_orderkey = o_orderkey",
+        )
+        .await?
+        .collect()
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(failed.contains("Cannot cast string"), "{failed}");
+    assert!(dir.path().read_dir()?.next().is_some());
+    assert_eq!(files(dir.path())?, 0);
+    Ok(())
+}
+
+fn files(dir: &Path) -> Result<usize> {
+    let mut count = 0;
+    for entry in dir.read_dir()? {
+        let path = entry?.path();
+        count += if path.is_dir() { files(&path)? } else { 1 };
+    }
+    Ok(count)
+}
+
+/// Without `map_lambda.shuffle_location`, q4's rows would go through the
 /// client.
 #[tokio::test]
-async fn shuffled_join_is_refused() -> Result<()> {
+async fn shuffled_join_with_nowhere_to_write_is_refused() -> Result<()> {
     let sql = std::fs::read_to_string("../../queries/q4.sql")?;
     let refused = session()
         .await?
@@ -134,6 +212,42 @@ async fn shuffled_join_is_refused() -> Result<()> {
         .await
         .unwrap_err();
     assert!(refused.to_string().contains("a shuffle of rows"));
+    Ok(())
+}
+
+/// Every task would write to the same object in the first, no task could
+/// write to the second, and the client couldn't delete what's written to the
+/// third.
+#[tokio::test]
+async fn unusable_shuffle_locations_are_refused() -> Result<()> {
+    let sql = std::fs::read_to_string("../../queries/q4.sql")?;
+    for location in [
+        "file:///tmp/run#1/",
+        "file:///tmp//run/",
+        "s3://unregistered/",
+    ] {
+        let ctx = session().await?;
+        ctx.sql(&format!("SET map_lambda.shuffle_location = '{location}'"))
+            .await?;
+        let refused = ctx.sql(&sql).await?.create_physical_plan().await;
+        let refused = refused.unwrap_err().to_string();
+        assert!(refused.contains(location), "{refused}");
+    }
+    Ok(())
+}
+
+/// Its partitions would be read as a direct shuffle's.
+#[tokio::test]
+async fn a_two_step_shuffle_is_refused() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let ctx = session().await?;
+    shuffle_to(&ctx, dir.path()).await?;
+    ctx.sql("SET distributed.two_step_shuffle_fanout_threshold = 1")
+        .await?;
+    let sql = std::fs::read_to_string("../../queries/q4.sql")?;
+    let refused = ctx.sql(&sql).await?.create_physical_plan().await;
+    let refused = refused.unwrap_err().to_string();
+    assert!(refused.contains("a two-step shuffle"), "{refused}");
     Ok(())
 }
 
@@ -159,24 +273,58 @@ async fn aggregate_under_a_join() -> Result<()> {
 }
 
 /// Every task of a join's stage is sent all of its build side, `part`,
-/// whether the stage's tasks run one join or share a union of them.
+/// whether the stage's tasks run one join or share a union of them. It goes by
+/// the client, or, with somewhere to write it, by there, and is then deleted.
 #[tokio::test]
 async fn broadcast_joins() -> Result<()> {
-    let ctx = session().await?;
-    for sql in [
-        "SELECT p_brand, sum(l_extendedprice) FROM lineitem JOIN part ON l_partkey = p_partkey
-         WHERE p_size = 15 GROUP BY p_brand ORDER BY p_brand",
+    let dir = tempfile::tempdir()?;
+    let by_client = session().await?;
+    let by_store = session().await?;
+    shuffle_to(&by_store, dir.path()).await?;
+    for (sql, queries) in [
+        "SELECT sum(l_extendedprice) FROM lineitem JOIN part ON l_partkey = p_partkey
+         WHERE p_size = 15",
         "SELECT count(*) FROM (
             SELECT l_orderkey FROM lineitem JOIN part ON l_partkey = p_partkey WHERE p_size = 15
             UNION ALL SELECT l_orderkey FROM lineitem JOIN part ON l_partkey = p_partkey WHERE p_size = 16
             UNION ALL SELECT l_orderkey FROM lineitem JOIN part ON l_partkey = p_partkey WHERE p_size = 17
         ) t",
-    ] {
-        let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+    ]
+    .into_iter()
+    .zip(1..)
+    {
+        let plan = by_store.sql(sql).await?.create_physical_plan().await?;
         let plan = display_plan_ascii(plan.as_ref(), false);
-        assert!(plan.contains("NetworkBroadcastExec"), "{plan}");
-        check_sql(&ctx, sql).await?;
+        // A shuffle would write files too.
+        let broadcasts =
+            plan.contains("NetworkBroadcastExec") && !plan.contains("NetworkShuffleExec");
+        assert!(broadcasts, "{plan}");
+        check_sql(&by_client, sql).await?;
+        check_sql(&by_store, sql).await?;
+        // Each query that wrote rows leaves an empty directory.
+        assert_eq!(dir.path().read_dir()?.count(), queries);
+        assert_eq!(files(dir.path())?, 0);
     }
+    Ok(())
+}
+
+/// What a broadcast may pass through the client is shared between the five
+/// tasks that write it, and counts the copy for each of the five that read it.
+/// Those that write `part` here have about 1.8 KB each: under a fifth of the
+/// limit, but over a twenty-fifth.
+#[tokio::test]
+async fn a_broadcast_counts_every_copy() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    // Each partition adds to what they write.
+    let ctx = session_with(SessionConfig::new().with_target_partitions(16)).await?;
+    shuffle_to(&ctx, dir.path()).await?;
+    ctx.sql("SET map_lambda.shuffle_inline_bytes = 20000")
+        .await?;
+    let sql = "SELECT sum(l_extendedprice) FROM lineitem JOIN part ON l_partkey = p_partkey
+        WHERE p_size = 15";
+    check_sql(&ctx, sql).await?;
+    // A query that wrote rows there leaves an empty directory.
+    assert_eq!(dir.path().read_dir()?.count(), 1);
     Ok(())
 }
 
@@ -299,6 +447,39 @@ async fn explain_analyze_shows_the_lambdas_metrics() -> Result<()> {
     }
     assert!(explained.contains("bytes_scanned="));
     assert!(explained.contains("mode=PartialReduce"));
+    Ok(())
+}
+
+/// Each task says how much it wrote to a shuffle, and how much it read: here,
+/// as nothing is broadcast, all that was written, once.
+#[tokio::test]
+async fn shuffled_bytes_are_measured() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let ctx = session_with(collecting_statistics(false)).await?;
+    shuffle_to(&ctx, dir.path()).await?;
+    let sql = "SELECT count(*) FROM orders JOIN lineitem ON o_orderkey = l_orderkey";
+    let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+    collect(Arc::clone(&plan), ctx.task_ctx()).await?;
+    let format = DistributedMetricsFormat::Aggregated;
+    let plan = rewrite_distributed_plan_with_metrics(plan, format).await?;
+    let (mut written, mut read) = (0, 0);
+    plan.apply(|node| {
+        if let Some(boundary) = node.as_network_boundary()
+            && let Stage::Local(stage) = boundary.input_stage()
+        {
+            let total = |name| {
+                stage
+                    .metrics_set
+                    .sum_by_name(name)
+                    .map_or(0, |v| v.as_usize())
+            };
+            written += total("shuffle_bytes_written");
+            read += total("shuffle_bytes_read");
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    assert!(written > 0);
+    assert_eq!(read, written);
     Ok(())
 }
 

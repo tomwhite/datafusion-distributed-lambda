@@ -17,3 +17,9 @@ resource = "arn:aws:s3:::{bucket}/*"
 [[functions.stage.bucket_access]]
 action = ["s3:ListBucket"]
 resource = "arn:aws:s3:::{bucket}"
+
+# Where `map_lambda.shuffle_location` may be: nowhere else in the bucket, so
+# that the workers can't overwrite the data in it.
+[[functions.stage.bucket_access]]
+action = ["s3:PutObject"]
+resource = "arn:aws:s3:::{bucket}/dfl-shuffle/*"

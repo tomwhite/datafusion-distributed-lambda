@@ -36,7 +36,8 @@ def s3_requests(directory: Path, iteration: int) -> Stats:
     if iteration >= len(iterations):
         return {}
     counts = iterations[iteration]
-    return {k: counts[k] for k in ("s3_gets", "s3_lists") if counts.get(k) is not None}
+    kinds = ("s3_gets", "s3_puts", "s3_lists")
+    return {k: counts[k] for k in kinds if counts.get(k) is not None}
 
 
 def dispatcher_function(record: Stats) -> str:

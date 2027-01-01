@@ -1,7 +1,7 @@
 //! A dispatcher that runs a combine stage DFD planned over its workers'
 //! outputs, so it returns one partial aggregate rather than one a worker.
 
-use crate::metrics::{self, Metrics};
+use crate::metrics::{self, Metrics, ShuffleBytes};
 use crate::s3::Requests;
 use crate::{Output, WorkerSession};
 use datafusion::arrow::record_batch::RecordBatch;
@@ -101,9 +101,11 @@ impl Reducer {
             self.elapsed + start.elapsed(),
             self.cold,
             Requests::default(),
+            ShuffleBytes::default(),
         );
         Ok(Some(Output {
             partitions: vec![batches],
+            shuffled: None,
             task: 0,
             metrics: Metrics::new(&nodes, &task)?,
             leaves: self.leaves,
