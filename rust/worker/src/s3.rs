@@ -3,16 +3,22 @@ use datafusion::common::{Result, internal_datafusion_err};
 use datafusion::execution::object_store::{DefaultObjectStoreRegistry, ObjectStoreRegistry};
 use futures::StreamExt;
 use futures::stream::BoxStream;
-use object_store::aws::AmazonS3Builder;
+use object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey};
 use object_store::path::Path;
 use object_store::{
-    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult,
+    ClientConfigKey, CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
+    ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult,
 };
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use url::Url;
+
+/// The longest a write to S3 may take. A task writes its share of a shuffle
+/// in one request, of up to S3's limit of 5 GB, which object_store's default
+/// of 30 seconds is too short for. Other requests keep the default, so that
+/// one that stalls is soon tried again.
+const WRITE_TIMEOUT: &str = "120 seconds";
 
 /// Makes an S3 store, with credentials and region from the environment, for
 /// each bucket on first use: a worker can't know which buckets its tasks
@@ -41,10 +47,13 @@ impl ObjectStoreRegistry for S3Registry {
         let bucket = url
             .host_str()
             .ok_or_else(|| internal_datafusion_err!("no bucket in {url}"))?;
-        let s3 = AmazonS3Builder::from_env()
-            .with_bucket_name(bucket)
-            .build()?;
-        let store: Arc<dyn ObjectStore> = Arc::new(Counted(Arc::new(s3)));
+        let s3 = AmazonS3Builder::from_env().with_bucket_name(bucket);
+        let timeout = AmazonS3ConfigKey::Client(ClientConfigKey::Timeout);
+        let writes = s3.clone().with_config(timeout, WRITE_TIMEOUT).build()?;
+        let store: Arc<dyn ObjectStore> = Arc::new(Counted {
+            store: Arc::new(s3.build()?),
+            writes: Arc::new(writes),
+        });
         self.0.register_store(url, Arc::clone(&store));
         Ok(store)
     }
@@ -55,16 +64,19 @@ impl ObjectStoreRegistry for S3Registry {
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Requests {
     pub gets: usize,
+    pub puts: usize,
     pub lists: usize,
 }
 
 static GETS: AtomicUsize = AtomicUsize::new(0);
+static PUTS: AtomicUsize = AtomicUsize::new(0);
 static LISTS: AtomicUsize = AtomicUsize::new(0);
 
 impl Requests {
     pub(crate) fn so_far() -> Self {
         Self {
             gets: GETS.load(Ordering::Relaxed),
+            puts: PUTS.load(Ordering::Relaxed),
             lists: LISTS.load(Ordering::Relaxed),
         }
     }
@@ -72,6 +84,7 @@ impl Requests {
     pub(crate) fn since(self, before: Self) -> Self {
         Self {
             gets: self.gets - before.gets,
+            puts: self.puts - before.puts,
             lists: self.lists - before.lists,
         }
     }
@@ -81,13 +94,18 @@ const KEYS_PER_LIST_PAGE: usize = 1000;
 
 /// Counts its store's requests. `get_ranges` must stay the trait's default,
 /// which goes through `get_opts`: the inner store's wouldn't be counted.
-/// HEADs go through `get_opts` too, and are billed as GETs.
+/// HEADs go through `get_opts` too, and are billed as GETs. A multipart upload
+/// isn't counted, as no task makes one.
 #[derive(Debug)]
-struct Counted(Arc<dyn ObjectStore>);
+struct Counted {
+    store: Arc<dyn ObjectStore>,
+    /// The same store, with [`WRITE_TIMEOUT`].
+    writes: Arc<dyn ObjectStore>,
+}
 
 impl fmt::Display for Counted {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Counted({})", self.0)
+        write!(f, "Counted({})", self.store)
     }
 }
 
@@ -114,7 +132,8 @@ impl ObjectStore for Counted {
         payload: PutPayload,
         opts: PutOptions,
     ) -> object_store::Result<PutResult> {
-        self.0.put_opts(location, payload, opts).await
+        PUTS.fetch_add(1, Ordering::Relaxed);
+        self.writes.put_opts(location, payload, opts).await
     }
 
     async fn put_multipart_opts(
@@ -122,7 +141,7 @@ impl ObjectStore for Counted {
         location: &Path,
         opts: PutMultipartOptions,
     ) -> object_store::Result<Box<dyn MultipartUpload>> {
-        self.0.put_multipart_opts(location, opts).await
+        self.store.put_multipart_opts(location, opts).await
     }
 
     async fn get_opts(
@@ -131,18 +150,18 @@ impl ObjectStore for Counted {
         options: GetOptions,
     ) -> object_store::Result<GetResult> {
         GETS.fetch_add(1, Ordering::Relaxed);
-        self.0.get_opts(location, options).await
+        self.store.get_opts(location, options).await
     }
 
     fn delete_stream(
         &self,
         locations: BoxStream<'static, object_store::Result<Path>>,
     ) -> BoxStream<'static, object_store::Result<Path>> {
-        self.0.delete_stream(locations)
+        self.store.delete_stream(locations)
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        count_pages(self.0.list(prefix))
+        count_pages(self.store.list(prefix))
     }
 
     fn list_with_offset(
@@ -150,12 +169,12 @@ impl ObjectStore for Counted {
         prefix: Option<&Path>,
         offset: &Path,
     ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        count_pages(self.0.list_with_offset(prefix, offset))
+        count_pages(self.store.list_with_offset(prefix, offset))
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
         LISTS.fetch_add(1, Ordering::Relaxed);
-        self.0.list_with_delimiter(prefix).await
+        self.store.list_with_delimiter(prefix).await
     }
 
     async fn copy_opts(
@@ -164,7 +183,7 @@ impl ObjectStore for Counted {
         to: &Path,
         options: CopyOptions,
     ) -> object_store::Result<()> {
-        self.0.copy_opts(from, to, options).await
+        self.store.copy_opts(from, to, options).await
     }
 }
 
@@ -175,8 +194,12 @@ mod tests {
     use object_store::memory::InMemory;
 
     #[tokio::test]
-    async fn counts_ranges_heads_and_list_pages() -> object_store::Result<()> {
-        let store = Counted(Arc::new(InMemory::new()));
+    async fn counts_requests_as_s3_bills_them() -> object_store::Result<()> {
+        let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let store = Counted {
+            store: Arc::clone(&inner),
+            writes: inner,
+        };
         let path = Path::from("a");
         store.put(&path, vec![0u8; 4 << 20].into()).await?;
         let before = Requests::so_far();
@@ -191,7 +214,10 @@ mod tests {
         }
         store.list(Some(&Path::from("b"))).count().await;
         let made = Requests::so_far().since(before);
-        assert_eq!((made.gets, made.lists), (3, 1));
+        assert_eq!(
+            (made.gets, made.puts, made.lists),
+            (3, KEYS_PER_LIST_PAGE, 1)
+        );
         Ok(())
     }
 }

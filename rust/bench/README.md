@@ -15,6 +15,9 @@ cargo run --release -- run \
   and it holds the results. `--data` is where the tables are.
 - `--tables` limits the tables registered, such as `--tables lineitem` for
   Q1 and Q6.
+- `--shuffle-location` is where [shuffles](../../README.md#shuffles) are
+  written, such as `s3://<bucket>/dfl-shuffle/`. Queries that shuffle rows need
+  it.
 - `--local` runs against a `cargo lambda watch`; `--in-process` invokes no
   Lambda.
 - S3 credentials come from the AWS SDK's chain (environment, profiles,
@@ -27,8 +30,8 @@ iteration, its planning time, each stage's map-lambda call (from the
 client: its dispatchers' request sizes, when their responses began and
 when their workers started; and its dispatchers', invocations' and
 workers' times), the time after the last call, the Lambdas' summed
-`lambda_time`, cold starts, the workers' S3 requests and an estimated
-cost, and the result: a digest of it, to compare runs by, and the table
+`lambda_time`, cold starts, the workers' S3 requests, the bytes they wrote
+to and read from shuffles, and an estimated cost, and the result: a digest of it, to compare runs by, and the table
 itself when it's at most 100 rows. dfbench itself keeps only the row
 count. It prints the same at the end of a run. The estimate covers
 compute (`--memory-mb`, the deployment's memory), Lambda requests and the

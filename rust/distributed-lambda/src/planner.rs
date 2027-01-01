@@ -27,7 +27,9 @@ use datafusion_distributed::{
     DistributedLeafExec, NetworkBoundaryExt, NetworkBroadcastExec, NetworkCoalesceExec,
     NetworkShuffleExec, SessionStateBuilderExt,
 };
+use object_store::path::Path;
 use std::sync::Arc;
+use url::Url;
 
 extensions_options! {
     /// map-lambda's options, set as `map_lambda.*`.
@@ -35,6 +37,12 @@ extensions_options! {
         /// The combine stage's tasks: how many dispatchers. At least two, as
         /// DFD folds a one-task stage into the stage above it.
         pub dispatchers: usize, default = 2
+        /// Whether an aggregate of one scan is combined by the dispatchers, in
+        /// a tree, and finished in the client. That suits few groups, as each
+        /// dispatcher returns all of its own in one Lambda response, of at
+        /// most 6 MB. Otherwise the groups are shuffled, as any other
+        /// aggregate's are, and finished by a stage of Lambdas.
+        pub reduction_tree: bool, default = true
         /// The project the lambdas were deployed as, which prefixes their
         /// names on AWS. Must match the project in
         /// `datafusion_distributed_lambda/deploy.toml`.
@@ -42,6 +50,20 @@ extensions_options! {
         /// A `cargo lambda watch` to call, such as `http://localhost:9000`,
         /// rather than AWS.
         pub endpoint_url: Option<String>, default = None
+        /// Where a shuffle's rows are written on their way from one stage to
+        /// the next, such as `s3://<bucket>/dfl-shuffle/`. Unset, a query
+        /// that shuffles rows is refused. The rows of a broadcast, a table
+        /// sent whole to every task of a join, are written here too, and
+        /// unset, pass through the client.
+        pub shuffle_location: Option<String>, default = None
+        /// The most bytes one shuffle may pass through the client, rather
+        /// than by `shuffle_location`. Each of a stage's tasks has an equal
+        /// share, and writes its rows to `shuffle_location` if they're over
+        /// it. If all the rows have one key, one task is sent them all, a
+        /// third larger in base64, from every shuffle it reads. Lambda takes
+        /// at most 6 MiB, so the default leaves room for four. For a
+        /// broadcast, the bytes sent to every task count.
+        pub shuffle_inline_bytes: usize, default = 1024 * 1024
     }
 }
 
@@ -67,11 +89,20 @@ pub trait MapLambdaExt: Sized {
     /// Sets [`MapLambdaConfig::dispatchers`].
     fn with_map_lambda_dispatchers(self, dispatchers: usize) -> Result<Self>;
 
+    /// Sets [`MapLambdaConfig::reduction_tree`].
+    fn with_map_lambda_reduction_tree(self, reduction_tree: bool) -> Result<Self>;
+
     /// Sets [`MapLambdaConfig::project`].
     fn with_map_lambda_project(self, project: &str) -> Result<Self>;
 
     /// Sets [`MapLambdaConfig::endpoint_url`].
     fn with_map_lambda_endpoint_url(self, endpoint_url: &str) -> Result<Self>;
+
+    /// Sets [`MapLambdaConfig::shuffle_location`].
+    fn with_map_lambda_shuffle_location(self, shuffle_location: &str) -> Result<Self>;
+
+    /// Sets [`MapLambdaConfig::shuffle_inline_bytes`].
+    fn with_map_lambda_shuffle_inline_bytes(self, shuffle_inline_bytes: usize) -> Result<Self>;
 }
 
 impl MapLambdaExt for SessionStateBuilder {
@@ -83,6 +114,10 @@ impl MapLambdaExt for SessionStateBuilder {
         Ok(set(self, |options| options.dispatchers = dispatchers))
     }
 
+    fn with_map_lambda_reduction_tree(self, reduction_tree: bool) -> Result<Self> {
+        Ok(set(self, |options| options.reduction_tree = reduction_tree))
+    }
+
     fn with_map_lambda_project(self, project: &str) -> Result<Self> {
         Ok(set(self, |options| options.project = project.to_string()))
     }
@@ -90,6 +125,18 @@ impl MapLambdaExt for SessionStateBuilder {
     fn with_map_lambda_endpoint_url(self, endpoint_url: &str) -> Result<Self> {
         Ok(set(self, |options| {
             options.endpoint_url = Some(endpoint_url.to_string())
+        }))
+    }
+
+    fn with_map_lambda_shuffle_location(self, shuffle_location: &str) -> Result<Self> {
+        Ok(set(self, |options| {
+            options.shuffle_location = Some(shuffle_location.to_string())
+        }))
+    }
+
+    fn with_map_lambda_shuffle_inline_bytes(self, shuffle_inline_bytes: usize) -> Result<Self> {
+        Ok(set(self, |options| {
+            options.shuffle_inline_bytes = shuffle_inline_bytes
         }))
     }
 }
@@ -106,6 +153,12 @@ fn set(
     builder
 }
 
+/// The `distributed.two_step_shuffle_fanout_threshold` that makes every
+/// shuffle direct, its consumers reading every producer. For a shuffle of more
+/// partitions than the threshold, DFD plans a two-step one, whose partitions
+/// are laid out in a way that [`Exchange`] doesn't read.
+const DIRECT_SHUFFLES: usize = usize::MAX;
+
 /// DFD's planner, set up to run each stage with `backend`.
 pub(crate) fn with_planner(
     builder: SessionStateBuilder,
@@ -121,12 +174,16 @@ pub(crate) fn with_planner(
     let cfg = builder.config().get_or_insert_default();
     MapLambdaConfig::ensure_in_config(cfg);
     if let Some(d_cfg) = cfg.options_mut().extensions.get_mut::<DistributedConfig>() {
-        // `Exchange` reads a shuffle's partitions as a direct shuffle lays
-        // them out.
-        d_cfg.two_step_shuffle_fanout_threshold = usize::MAX;
+        d_cfg.two_step_shuffle_fanout_threshold = DIRECT_SHUFFLES;
     }
     let prev = std::mem::take(builder.query_planner());
     builder.with_query_planner(Arc::new(MapLambdaQueryPlanner { prev }))
+}
+
+/// Whether the session's [`MapLambdaConfig::reduction_tree`] is on.
+pub(crate) fn reduction_tree(options: &ConfigOptions) -> bool {
+    let map_lambda = options.extensions.get::<MapLambdaConfig>();
+    map_lambda.is_some_and(|options| options.reduction_tree)
 }
 
 /// The leaf stage's tasks, and the combine stage's, for a session set up
@@ -185,16 +242,23 @@ impl QueryPlanner for MapLambdaQueryPlanner {
             return internal_err!("no distributed planner to wrap");
         };
         let plan = prev.create_physical_plan(logical_plan, session).await?;
-        refuse_what_cant_run(&plan)?;
+        refuse_what_cant_run(&plan, session)?;
         Ok(plan)
     }
 }
 
 /// Refuses a plan whose head would scan anything, as the client runs it,
-/// or whose stages meet in a way [`Exchange`] can't run. A shuffle passes
-/// through the client, so only partial aggregates may be shuffled, not
-/// rows.
-fn refuse_what_cant_run(plan: &Arc<dyn ExecutionPlan>) -> Result<()> {
+/// or whose stages meet in a way [`Exchange`] can't run. Without a
+/// `shuffle_location`, a shuffle passes through the client, so only partial
+/// aggregates may be shuffled, not rows.
+fn refuse_what_cant_run(plan: &Arc<dyn ExecutionPlan>, session: &dyn Session) -> Result<()> {
+    let extensions = &session.config_options().extensions;
+    let two_step_threshold = extensions
+        .get::<DistributedConfig>()
+        .map(|d_cfg| d_cfg.two_step_shuffle_fanout_threshold);
+    let location = extensions
+        .get::<MapLambdaConfig>()
+        .and_then(|options| options.shuffle_location.as_deref());
     plan.apply(|node| {
         let supported = node.is::<NetworkCoalesceExec>()
             || node.is::<NetworkShuffleExec>()
@@ -202,8 +266,26 @@ fn refuse_what_cant_run(plan: &Arc<dyn ExecutionPlan>) -> Result<()> {
         if node.is_network_boundary() && !supported {
             return not_impl_err!("{} between stages", node.name());
         }
-        if node.is::<NetworkShuffleExec>() && !shuffles_partial_aggregate(node) {
-            return not_impl_err!("a shuffle of rows, which would pass through the client");
+        if let (true, Some(location)) = (node.is::<NetworkBroadcastExec>(), location) {
+            check_shuffle_location(location, session)?;
+        }
+        if node.is::<NetworkShuffleExec>() {
+            if two_step_threshold != Some(DIRECT_SHUFFLES) {
+                return not_impl_err!(
+                    "a two-step shuffle, which distributed.two_step_shuffle_fanout_threshold \
+                     asks for: leave it unset"
+                );
+            }
+            match location {
+                Some(location) => check_shuffle_location(location, session)?,
+                None if shuffles_partial_aggregate(node) => {}
+                None => {
+                    return not_impl_err!(
+                        "a shuffle of rows, which would pass through the client: \
+                         set map_lambda.shuffle_location"
+                    );
+                }
+            }
         }
         Ok(TreeNodeRecursion::Continue)
     })?;
@@ -220,6 +302,35 @@ fn refuse_what_cant_run(plan: &Arc<dyn ExecutionPlan>) -> Result<()> {
     })?;
     if scans_in_head {
         return not_impl_err!("a plan whose head scans, which the client would run");
+    }
+    Ok(())
+}
+
+/// Refuses a location that tasks can't add their objects' names to, or that
+/// the client, which deletes the objects, has no object store for.
+fn check_shuffle_location(location: &str, session: &dyn Session) -> Result<()> {
+    let url = match Url::parse(location) {
+        Ok(url) => url,
+        Err(e) => {
+            return plan_err!("map_lambda.shuffle_location is {location}, not a URL: {e}");
+        }
+    };
+    // Names added after either wouldn't be part of the path, so every task
+    // would write the same object.
+    if url.query().is_some() || url.fragment().is_some() {
+        return plan_err!("map_lambda.shuffle_location is {location}, which has a ? or #");
+    }
+    // An object store's paths have no empty segments, as `a//b` does.
+    if let Err(e) = Path::from_url_path(url.path().trim_end_matches('/')) {
+        return plan_err!("map_lambda.shuffle_location is {location}, not a usable path: {e}");
+    }
+    let stores = &session.runtime_env().object_store_registry;
+    if let Err(e) = stores.get_store(&url) {
+        return plan_err!(
+            "map_lambda.shuffle_location is {location}, which this session can't access. \
+             Register an object store for it, as creating a table in the same bucket does \
+             in dfl: {e}"
+        );
     }
     Ok(())
 }

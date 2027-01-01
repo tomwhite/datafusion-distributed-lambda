@@ -18,12 +18,15 @@ use datafusion::execution::{SessionStateBuilder, TaskContext};
 use datafusion::physical_plan::metrics::MetricsSet;
 use datafusion::physical_plan::{ExecutionPlan, collect, collect_partitioned};
 use datafusion::prelude::{SessionConfig, SessionContext};
-use datafusion_distributed::{DistributedCodec, DistributedTaskContext, NetworkBoundaryExt};
+use datafusion_distributed::{
+    DistributedCodec, DistributedExt, DistributedTaskContext, NetworkBoundaryExt, Stage,
+};
 use datafusion_proto::bytes::{
     physical_plan_from_bytes_with_extension_codec, physical_plan_to_bytes_with_extension_codec,
 };
 use lambda_runtime::{LambdaEvent, service_fn, tracing};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -32,6 +35,9 @@ pub mod partial_reduce;
 pub use metrics::Metrics;
 mod s3;
 pub use s3::S3Registry;
+pub mod shuffle;
+use metrics::ShuffleBytes;
+use shuffle::{Reads, ShuffleChannel, ShuffleRead, ShuffleWrite, Shuffled};
 
 /// The session a deployment's Lambdas decode and run tasks in: what its
 /// plans need to execute, such as an extension's codec and functions. What
@@ -69,9 +75,27 @@ pub async fn run_stage<W: WorkerSession>() -> std::result::Result<(), lambda_run
     let ctx = context::<W>()?;
     let handler = |event: LambdaEvent<Request>| {
         let ctx = ctx.clone();
-        async move { Ok::<_, lambda_runtime::Error>(run_task(&ctx, &event.payload.task).await?) }
+        async move {
+            let ran = run_task(&ctx, &event.payload.task).await;
+            release_memory();
+            Ok::<_, lambda_runtime::Error>(ran?)
+        }
     };
     lambda_runtime::run(service_fn(handler)).await
+}
+
+/// Gives the memory that a task has freed back to the system.
+///
+/// AWS runs a Lambda's next task in the same process, and glibc's allocator
+/// keeps much of what's freed, scattered so that later tasks reuse little of
+/// it. Splitting rows between many partitions leaves the most: a task that
+/// wrote a 60 MB shuffle left the process 150 to 300 MB larger each time.
+fn release_memory() {
+    // SAFETY: it takes no pointers, and may be called at any time.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        libc::malloc_trim(0);
+    }
 }
 
 /// One task: its plan, and what it reads from other stages.
@@ -79,21 +103,37 @@ pub async fn run_stage<W: WorkerSession>() -> std::result::Result<(), lambda_run
 pub struct Task {
     /// The task's plan, from [`encode_plan`].
     pub plan: String,
-    /// For each network boundary in the plan, in pre-order: for each of its
-    /// partitions, the base64 Arrow IPC streams that make it up.
-    pub inputs: Vec<Vec<Vec<String>>>,
+    /// For each network boundary in the plan, in pre-order, what it reads.
+    pub inputs: Vec<Input>,
     /// The task's number in its stage, given back in its [`Output`], so a
     /// dispatcher can say whose metrics it carries.
     pub number: usize,
     /// How many tasks its stage has.
     pub count: usize,
+    /// For a task whose rows are shuffled or broadcast, how to pass them on.
+    #[serde(default)]
+    pub shuffle: Option<ShuffleWrite>,
+}
+
+/// What a network boundary reads from another stage.
+#[derive(Deserialize, Serialize)]
+pub enum Input {
+    /// For each of its partitions, the base64 Arrow IPC streams that make it
+    /// up.
+    Partitions(Vec<Vec<String>>),
+    /// This task's share of a shuffle, or all of a broadcast.
+    Shuffle(ShuffleRead),
 }
 
 /// A task's output, or a combining dispatcher's state.
 #[derive(Clone, Default, Deserialize, Serialize)]
 pub struct Output {
-    /// Each output partition as a base64 Arrow IPC stream.
+    /// Each output partition as a base64 Arrow IPC stream, but for a task
+    /// whose rows are shuffled or broadcast.
     pub partitions: Vec<String>,
+    /// The output partitions of a task whose rows are shuffled or broadcast.
+    #[serde(default)]
+    pub shuffled: Option<Shuffled>,
     /// The [`Task::number`] of the task this is the output of.
     #[serde(default)]
     pub task: usize,
@@ -147,18 +187,32 @@ pub fn decode_batches(batches: &str) -> Result<Vec<RecordBatch>> {
         .map_err(Into::into)
 }
 
+pub(crate) fn external(e: impl std::error::Error + Send + Sync + 'static) -> DataFusionError {
+    DataFusionError::External(Box::new(e))
+}
+
 /// Run `task`, its network boundaries reading its inputs, returning each of
 /// its output partitions and what DataFusion recorded running it.
 pub async fn run_task(ctx: &SessionContext, task: &Task) -> Result<Output> {
     let (start, cold, requests) = (Instant::now(), metrics::cold(), s3::Requests::so_far());
     let mut inputs = task.inputs.iter();
+    let mut shuffles = HashMap::new();
     let plan = decode_plan(ctx, &task.plan)?
         .transform_down(|node| {
-            if !node.is_network_boundary() {
+            let Some(boundary) = node.as_network_boundary() else {
                 return Ok(Transformed::no(node));
-            }
-            let Some(input) = inputs.next() else {
-                return internal_err!("no input for {}", node.name());
+            };
+            let input = match inputs.next() {
+                Some(Input::Partitions(input)) => input,
+                Some(Input::Shuffle(read)) => {
+                    let Stage::Remote(stage) = boundary.input_stage() else {
+                        return internal_err!("a shuffle of a stage never routed");
+                    };
+                    // The node stays, to read them through a `ShuffleChannel`.
+                    shuffles.insert(stage.num, (read.clone(), node.schema()));
+                    return Ok(Transformed::no(node));
+                }
+                None => return internal_err!("no input for {}", node.name()),
             };
             let mut partitions = Vec::with_capacity(input.len());
             for streams in input {
@@ -175,23 +229,40 @@ pub async fn run_task(ctx: &SessionContext, task: &Task) -> Result<Output> {
     if inputs.next().is_some() {
         return internal_err!("more inputs than network boundaries");
     }
+    let reads = Arc::new(Reads::default());
+    let shuffles_read = !shuffles.is_empty();
     // Plan nodes such as a union's isolator pick their share by it.
     let config = ctx
         .copied_config()
         .with_extension(Arc::new(DistributedTaskContext {
             task_index: task.number,
             task_count: task.count,
-        }));
-    let task_ctx = TaskContext::from(&ctx.state()).with_session_config(config);
-    let schema = plan.schema();
-    let partitions = collect_partitioned(Arc::clone(&plan), Arc::new(task_ctx))
-        .await?
-        .iter()
-        .map(|batches| encode_batches(&schema, batches))
-        .collect::<Result<_>>()?;
+        }))
+        .with_distributed_channel_resolver(ShuffleChannel::new(shuffles, Arc::clone(&reads)));
+    let task_ctx = Arc::new(TaskContext::from(&ctx.state()).with_session_config(config));
+    let (partitions, shuffled) = match &task.shuffle {
+        Some(to) => {
+            let shuffled = shuffle::write(&plan, task_ctx, task.number, to).await?;
+            (vec![], Some(shuffled))
+        }
+        None => {
+            let schema = plan.schema();
+            let partitions = collect_partitioned(Arc::clone(&plan), task_ctx)
+                .await?
+                .iter()
+                .map(|batches| encode_batches(&schema, batches))
+                .collect::<Result<_>>()?;
+            (partitions, None)
+        }
+    };
     let nodes = metrics::plan_metrics(&plan)?;
+    let shuffle_bytes = ShuffleBytes {
+        read: shuffles_read.then(|| reads.bytes()),
+        written: shuffled.as_ref().map(Shuffled::bytes),
+    };
     Ok(Output {
         partitions,
+        shuffled,
         task: task.number,
         metrics: Metrics::new(
             &nodes,
@@ -199,6 +270,7 @@ pub async fn run_task(ctx: &SessionContext, task: &Task) -> Result<Output> {
                 start.elapsed(),
                 cold,
                 s3::Requests::so_far().since(requests),
+                shuffle_bytes,
             ),
         )?,
         leaves: vec![],

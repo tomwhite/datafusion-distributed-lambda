@@ -65,6 +65,11 @@ struct MapLambdaBackend {
     #[structopt(long)]
     data: Option<Url>,
 
+    /// Where shuffles are written, such as `s3://<bucket>/dfl-shuffle/`.
+    /// Without it, a query that shuffles rows is refused.
+    #[structopt(long)]
+    shuffle_location: Option<String>,
+
     /// The tables to register, each a directory of Parquet files.
     #[structopt(
         long,
@@ -116,6 +121,12 @@ impl BenchmarkBackend for MapLambdaBackend {
         let builder = builder
             .with_map_lambda_dispatchers(self.dispatchers)
             .expect("an option");
+        let builder = match &self.shuffle_location {
+            Some(location) => builder
+                .with_map_lambda_shuffle_location(location)
+                .expect("an option"),
+            None => builder,
+        };
         let builder = match self.local {
             true => builder
                 .with_map_lambda_endpoint_url(LOCAL_ENDPOINT_URL)

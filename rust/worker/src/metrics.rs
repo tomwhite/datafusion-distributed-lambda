@@ -85,10 +85,24 @@ pub(crate) fn add_plan_metrics(nodes: &mut Vec<MetricsSet>, more: Vec<MetricsSet
     }
 }
 
+/// The bytes of shuffles, or of broadcasts, that a task read and wrote, as
+/// they were encoded, whether they went by an object store or the client.
+/// `None` if it had none to read, or to write.
+#[derive(Default)]
+pub(crate) struct ShuffleBytes {
+    pub read: Option<usize>,
+    pub written: Option<usize>,
+}
+
 /// A task's own metrics: how long it took in the Lambda, whether it was the
-/// first in its execution environment, so paid for the cold start, and the
-/// S3 requests it made.
-pub(crate) fn task_metrics(elapsed: Duration, cold: bool, requests: Requests) -> MetricsSet {
+/// first in its execution environment, so paid for the cold start, the S3
+/// requests it made, and the bytes of shuffles and broadcasts it passed on.
+pub(crate) fn task_metrics(
+    elapsed: Duration,
+    cold: bool,
+    requests: Requests,
+    shuffled: ShuffleBytes,
+) -> MetricsSet {
     let time = Time::new();
     time.add_duration(elapsed);
     let mut task = MetricsSet::new();
@@ -101,7 +115,17 @@ pub(crate) fn task_metrics(elapsed: Duration, cold: bool, requests: Requests) ->
     )));
     task.push(count("lambda_cold_starts", usize::from(cold)));
     task.push(count("s3_gets", requests.gets));
+    task.push(count("s3_puts", requests.puts));
     task.push(count("s3_lists", requests.lists));
+    // Only of a task that does either, as most stages' don't.
+    for (name, bytes) in [
+        ("shuffle_bytes_read", shuffled.read),
+        ("shuffle_bytes_written", shuffled.written),
+    ] {
+        if let Some(bytes) = bytes {
+            task.push(count(name, bytes));
+        }
+    }
     task
 }
 

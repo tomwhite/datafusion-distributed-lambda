@@ -17,9 +17,10 @@ def test_loads_an_iterations_records(tmp_path):
 
 
 def test_reads_an_iterations_s3_requests_from_its_summary(tmp_path):
-    iterations = [{"s3_gets": 5, "s3_lists": 0}, {"s3_gets": None, "s3_lists": None}, {}]
+    counted = {"s3_gets": 5, "s3_puts": 2, "s3_lists": 0}
+    iterations = [counted, dict.fromkeys(counted), {}]
     (tmp_path / "q1.json").write_text(json.dumps({"iterations": iterations}))
-    assert s3_requests(tmp_path / "q1", 0) == {"s3_gets": 5, "s3_lists": 0}
+    assert s3_requests(tmp_path / "q1", 0) == counted
     assert s3_requests(tmp_path / "q1", 1) == {}
     assert s3_requests(tmp_path / "q1", 2) == {}
     assert s3_requests(tmp_path / "q1", 3) == {}

@@ -1,5 +1,5 @@
-//! DFD's TPC-H and TPC-DS queries, each either refused while it's planned
-//! or run in-process and returning what it does single-node.
+//! DFD's TPC-H and TPC-DS queries, each run in-process and returning what
+//! it does single-node.
 //!
 //! The data is generated on first run, under cargo's target directory.
 
@@ -7,19 +7,35 @@ use datafusion::arrow::array::RecordBatch;
 use datafusion::common::{DataFusionError, Result};
 use datafusion::execution::SessionStateBuilder;
 use datafusion::physical_plan::{ExecutionPlan, collect};
-use datafusion::prelude::SessionContext;
+use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion_datasets::parquet_layout::ParquetLayout;
 use datafusion_datasets::{register_tables, tpcds, tpch};
 use datafusion_distributed::test_utils::property_based::{compare_ordering, compare_result_set};
 use datafusion_distributed::{DistributedExec, DistributedExt};
 use datafusion_distributed_lambda::MapLambdaExt;
 use datafusion_distributed_lambda::testing::InProcessExt;
+use futures::{StreamExt, stream};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use tokio::sync::OnceCell;
+use url::Url;
 
-#[tokio::test]
+/// Joined as the planner chooses, so small tables are broadcast.
+#[tokio::test(flavor = "multi_thread")]
 async fn tpch() -> Result<()> {
+    run_tpch(Joins::Planned).await
+}
+
+/// With no table small enough to broadcast, as at a large scale factor, so
+/// that every join but those that must broadcast shuffles both its sides.
+#[tokio::test(flavor = "multi_thread")]
+async fn tpch_shuffled() -> Result<()> {
+    run_tpch(Joins::Shuffled).await
+}
+
+async fn run_tpch(joins: Joins) -> Result<()> {
+    static GENERATED: OnceCell<()> = OnceCell::const_new();
     let spec = tpch::TpchSpec {
         location: env!("CARGO_TARGET_TMPDIR").to_string(),
         scale_factor: 0.1,
@@ -28,17 +44,19 @@ async fn tpch() -> Result<()> {
             ..ParquetLayout::default()
         },
     };
-    tpch::generate_data(&spec).await.unwrap();
+    GENERATED
+        .get_or_init(|| async { tpch::generate_data(&spec).await.unwrap() })
+        .await;
     let queries = tpch::get_queries()
         .into_iter()
         .map(|id| Ok((tpch::get_query(&id)?, id)))
         .collect::<Result<Vec<_>>>()?;
-    run_suite(&PathBuf::from(spec.dataset()), queries).await
+    run_suite(&PathBuf::from(spec.dataset()), queries, joins).await
 }
 
 /// Ignored, as its data takes minutes to generate. Scale factor 1, as at
 /// less some queries return nothing.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 #[ignore]
 async fn tpcds() -> Result<()> {
     let spec = tpcds::TpcdsSpec {
@@ -54,7 +72,15 @@ async fn tpcds() -> Result<()> {
         .into_iter()
         .map(|id| Ok((tpcds::get_query(&id)?, id)))
         .collect::<Result<Vec<_>>>()?;
-    run_suite(&PathBuf::from(spec.dataset()), queries).await
+    run_suite(&PathBuf::from(spec.dataset()), queries, Joins::Planned).await
+}
+
+const QUERIES_AT_ONCE: usize = 4;
+
+#[derive(Clone, Copy)]
+enum Joins {
+    Planned,
+    Shuffled,
 }
 
 enum Outcome {
@@ -76,45 +102,53 @@ impl fmt::Display for Outcome {
     }
 }
 
-/// Fails if any query that wasn't refused returned something other than
-/// it does single-node, or an error.
-async fn run_suite(data: &Path, queries: Vec<(String, String)>) -> Result<()> {
-    let mut outcomes = vec![];
-    for (sql, id) in queries {
-        let data = data.to_path_buf();
-        // A panic is a wrong outcome for one query, not the end of the suite.
-        let outcome = tokio::spawn(async move { outcome(&data, &sql).await })
-            .await
-            .unwrap_or_else(|panic| Outcome::Wrong(format!("panicked: {panic}")));
-        println!("{id}: {outcome}");
-        outcomes.push((id, outcome));
-    }
-    let count = |f: fn(&Outcome) -> bool| outcomes.iter().filter(|(_, o)| f(o)).count();
+/// Fails if any query was refused, or returned an error, or something other
+/// than it does single-node.
+async fn run_suite(data: &Path, queries: Vec<(String, String)>, joins: Joins) -> Result<()> {
+    let shuffles = tempfile::tempdir()?;
+    let outcomes: Vec<_> = stream::iter(queries)
+        .map(|(sql, id)| {
+            let (data, shuffles) = (data.to_path_buf(), shuffles.path().to_path_buf());
+            async move {
+                // A panic is a wrong outcome for one query, not the end of the suite.
+                let outcome =
+                    tokio::spawn(async move { outcome(&data, &shuffles, joins, &sql).await })
+                        .await
+                        .unwrap_or_else(|panic| Outcome::Wrong(format!("panicked: {panic}")));
+                println!("{id}: {outcome}");
+                (id, outcome)
+            }
+        })
+        .buffered(QUERIES_AT_ONCE)
+        .collect()
+        .await;
+    let ids = |f: fn(&Outcome) -> bool| -> Vec<String> {
+        let outcomes = outcomes.iter().filter(|(_, o)| f(o));
+        outcomes.map(|(id, _)| id.clone()).collect()
+    };
+    let refused = ids(|o| matches!(o, Outcome::Refused(_)));
+    let wrong = ids(|o| matches!(o, Outcome::Wrong(_)));
     println!(
         "{} matched, {} local, {} refused, {} wrong",
-        count(|o| matches!(o, Outcome::Matched)),
-        count(|o| matches!(o, Outcome::Local)),
-        count(|o| matches!(o, Outcome::Refused(_))),
-        count(|o| matches!(o, Outcome::Wrong(_))),
+        ids(|o| matches!(o, Outcome::Matched)).len(),
+        ids(|o| matches!(o, Outcome::Local)).len(),
+        refused.len(),
+        wrong.len(),
     );
-    let wrong: Vec<_> = outcomes
-        .iter()
-        .filter(|(_, o)| matches!(o, Outcome::Wrong(_)))
-        .map(|(id, _)| id.as_str())
-        .collect();
     assert!(wrong.is_empty(), "wrong: {}", wrong.join(", "));
+    assert!(refused.is_empty(), "refused: {}", refused.join(", "));
     Ok(())
 }
 
-async fn outcome(data: &Path, sql: &str) -> Outcome {
-    match try_outcome(data, sql).await {
+async fn outcome(data: &Path, shuffles: &Path, joins: Joins, sql: &str) -> Outcome {
+    match try_outcome(data, shuffles, joins, sql).await {
         Ok(outcome) => outcome,
         Err(e) => Outcome::Wrong(e.to_string()),
     }
 }
 
-async fn try_outcome(data: &Path, sql: &str) -> Result<Outcome> {
-    let ctx = session(data).await?;
+async fn try_outcome(data: &Path, shuffles: &Path, joins: Joins, sql: &str) -> Result<Outcome> {
+    let ctx = session(data, shuffles, joins).await?;
     let single = SessionContext::new();
     register_tables(&single, data).await?;
 
@@ -160,13 +194,23 @@ async fn run(ctx: &SessionContext, plan: &Arc<dyn ExecutionPlan>) -> Result<Vec<
 }
 
 /// As `tpch.rs` sets up its sessions: uneven, so a dispatcher's group
-/// differs from DFD's.
-async fn session(data: &Path) -> Result<SessionContext> {
+/// differs from DFD's. Shuffles are written to `shuffles`, however small.
+async fn session(data: &Path, shuffles: &Path, joins: Joins) -> Result<SessionContext> {
+    let mut config = SessionConfig::new();
+    if let Joins::Shuffled = joins {
+        let optimizer = &mut config.options_mut().optimizer;
+        optimizer.hash_join_single_partition_threshold = 0;
+        optimizer.hash_join_single_partition_threshold_rows = 0;
+    }
+    let shuffles = Url::from_directory_path(shuffles).unwrap();
     let state = SessionStateBuilder::new()
         .with_default_features()
+        .with_config(config)
         .with_in_process_planner()?
         .with_distributed_max_tasks_per_stage(5)?
         .with_map_lambda_dispatchers(2)?
+        .with_map_lambda_shuffle_location(shuffles.as_str())?
+        .with_map_lambda_shuffle_inline_bytes(0)?
         .build();
     let ctx = SessionContext::from(state);
     register_tables(&ctx, data).await?;
