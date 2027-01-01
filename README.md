@@ -124,6 +124,50 @@ and `SET map_lambda.dispatchers = 4` work too. `map_lambda.project` is the
 deployed project, `datafusion-distributed-lambda` by default, and
 `map_lambda.endpoint_url` a `cargo lambda watch` to call rather than AWS.
 
+### Your own operators and functions
+
+A query can use what DataFusion doesn't have, such as an operator that reads
+another file format, or a function of your own. The client plans with it, but
+the Lambdas run it, so they have to be built with it too.
+
+An operator is a DataFusion `ExecutionPlan`. To send one to a Lambda takes a
+codec, which turns it into bytes and back: an implementation of DataFusion's
+`PhysicalExtensionCodec`. Give the codec to the Lambdas by implementing
+`WorkerSession`, from the `datafusion-distributed-lambda-worker` crate, which
+sets up the DataFusion session that their tasks run in:
+
+```rust
+struct MySession;
+
+impl WorkerSession for MySession {
+    fn context(builder: SessionStateBuilder) -> Result<SessionContext> {
+        let builder = builder.with_distributed_user_codec(MyCodec);
+        let ctx = SessionContext::from(builder.build());
+        ctx.register_udf(my_function());
+        Ok(ctx)
+    }
+}
+```
+
+Then build three binaries to deploy, as this project's own do, but with your
+session in two of them:
+
+| Binary | Its `main` |
+|---|---|
+| [`stage`](rust/stage/src/main.rs) | `run_stage::<MySession>().await` |
+| [`dispatcher-partial-reduce`](rust/dispatcher-partial-reduce/src/main.rs) | `map_lambda_dispatcher::run_with::<PartialReduce<MySession>>().await` |
+| [`dispatcher`](rust/dispatcher/src/main.rs) | unchanged |
+
+Deploy them with a [`deploy.toml`](datafusion_distributed_lambda/deploy.toml)
+that names a project of your own, as in [Deploying from
+source](#deploying-from-source). In the client, register the same codec and
+functions, and call `with_map_lambda_project` with the project's name.
+
+To test without Lambda, `with_in_process_planner_for::<MySession>()` runs the
+tasks in the client, in the session that the Lambdas would have.
+[`custom_operator.rs`](rust/distributed-lambda/tests/custom_operator.rs) is a
+whole example.
+
 ## The CLI
 
 `dfl` is datafusion-cli, with `with_map_lambda_planner()`, as DFD's `dfd

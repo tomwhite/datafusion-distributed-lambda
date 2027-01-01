@@ -1989,6 +1989,7 @@ dependencies = [
  "datafusion-datasets",
  "datafusion-distributed",
  "datafusion-distributed-lambda-worker",
+ "datafusion-proto",
  "futures",
  "http 1.5.0",
  "map-lambda-client",
